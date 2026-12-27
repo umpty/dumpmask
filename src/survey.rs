@@ -386,7 +386,13 @@ impl Proposal<'_> {
             let mask = proposed(key, &Shape::Text(u64::MAX), found.map(|(kind, _)| kind));
             let decision = match mask {
                 Some(mask) => mask.word(),
-                None if self.undecided == Undecided::Mask || facts.filled == 0 => "text",
+                None if self.undecided == Undecided::Mask || facts.filled == 0 => {
+                    if facts.is_all_numbers() && facts.filled > 0 {
+                        "number"
+                    } else {
+                        "text"
+                    }
+                }
                 None => DECIDE,
             };
             let reason = found.map_or(format!("{} values", facts.filled), |(kind, count)| {

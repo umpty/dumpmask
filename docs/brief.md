@@ -76,7 +76,7 @@ A single value is held in memory as a whole, so a dump with one of 500 MB needs 
 
 ## Choices
 
-- **A permutation instead of a hash for keys.** Numbers and codes go through a Feistel network of ten rounds as in NIST FF1, with keyed BLAKE3 as the round function. Equal in is equal out, two values never clash, and nothing has to be remembered, so memory does not grow with the dump.
+- **A permutation instead of a hash for keys.** Numbers and codes go through a Feistel network of ten rounds as in NIST FF1, with SipHash-2-4 as the keyed round function and a key derived by BLAKE3. Equal in is equal out, two values never clash, and nothing has to be remembered, so memory does not grow with the dump.
 - **The key is random and forgotten.** A hash without one can be undone for a number of nine digits by trying them all.
 - **Dates move within a block of 365 days**, also by a permutation. One shift for all would give away every date to somebody who knows one.
 - **A kept column is still looked at.** The plan was made on an older dump, and a column of codes can hold mail addresses today.

@@ -433,3 +433,136 @@ pub(crate) fn describe(server: Server) -> &'static str {
         Server::Histograms => "statistics with real values",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const DUMPS: [&[u8]; 2] = [
+        include_bytes!("../tests/cli/mysql.sql"),
+        include_bytes!("../tests/cli/mariadb.sql"),
+    ];
+    /// Pieces that change how the rest is read.
+    const PIECES: &[&[u8]] = &[
+        b"'",
+        b"\"",
+        b"`",
+        b"\\",
+        b"/*",
+        b"/*!",
+        b"/*M!",
+        b"*/",
+        b"--",
+        b"-- ",
+        b"#",
+        b";",
+        b";;",
+        b"(",
+        b")",
+        b",",
+        b"\n",
+        b"\0",
+        b"\xff",
+        b"0x",
+        b"_binary ",
+        b"DELIMITER ;;\n",
+        b"DEFAULT",
+        b"COMMENT 'x'",
+        b"NULL",
+        b"CHECK (1)",
+        b"SET sql_mode='NO_BACKSLASH_ESCAPES';",
+        b" VALUES ",
+    ];
+
+    /// A plan that copies all that it is asked about.
+    fn copying(dump: &[u8]) -> Plan {
+        let keep = "keep email phone iban card json php binary";
+        let mut text = String::from("version = 1\n[settings]\n");
+        for setting in ["comments", "definers", "server"] {
+            text += &format!("{setting} = \"keep\"\n");
+        }
+        let mut plan = Plan::parse(&text).unwrap();
+        let Decision::Keep(accepted) = Decision::parse(keep).unwrap() else {
+            panic!("{keep} is a decision to keep");
+        };
+        let mut script = Script::new(dump);
+        while let Ok(Some(item)) = script.next() {
+            match item {
+                Item::Statement(_, Meaning::Table(table)) => {
+                    let columns = table.columns.iter().map(|column| {
+                        let decision = if column.is_computed {
+                            Decision::Computed
+                        } else {
+                            Decision::Keep(accepted.clone())
+                        };
+                        (column.name.to_lowercase(), ColumnPlan::Whole(decision))
+                    });
+                    let table_plan = crate::plan::TablePlan {
+                        extent: Extent::Everything,
+                        columns: columns.collect(),
+                    };
+                    for code in &table.code {
+                        let choice = Choice::Keep(accepted.clone());
+                        plan.code.insert(code.title.clone(), choice);
+                    }
+                    plan.tables.insert(table.name.clone(), table_plan);
+                }
+                Item::Statement(_, Meaning::Code(routine)) => {
+                    plan.code
+                        .insert(routine.title, Choice::Keep(accepted.clone()));
+                }
+                Item::Insert(..) => {
+                    if script.rows(&mut Nothing).is_err() {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        plan
+    }
+
+    proptest! {
+        /// Whatever happens to a dump, it is copied exactly or refused.
+        #[test]
+        fn a_changed_dump_is_copied_or_refused(
+            which in 0_usize..2,
+            changes in prop::collection::vec((any::<prop::sample::Index>(), 0..PIECES.len(), 0_usize..12), 0..4),
+        ) {
+            let mut dump = DUMPS[which].to_vec();
+            for (place, piece, length) in changes {
+                let start = place.index(dump.len());
+                let end = (start + length).min(dump.len());
+                dump.splice(start..end, PIECES[piece].iter().copied());
+            }
+            let key = Key::derived_from(b"a secret of a test");
+            let mut out = vec![];
+            if apply(&dump[..], &copying(&dump), &key, &mut out).is_ok() {
+                prop_assert!(out == dump);
+            }
+        }
+
+        #[test]
+        fn a_changed_dump_never_breaks_the_program(
+            which in 0_usize..2,
+            changes in prop::collection::vec((any::<prop::sample::Index>(), 0..PIECES.len(), 0_usize..12), 0..4),
+        ) {
+            let mut dump = DUMPS[which].to_vec();
+            for (place, piece, length) in changes {
+                let start = place.index(dump.len());
+                let end = (start + length).min(dump.len());
+                dump.splice(start..end, PIECES[piece].iter().copied());
+            }
+            let undecided = crate::survey::Undecided::Mask;
+            if let Ok(survey) = crate::survey::survey(&dump[..], undecided) {
+                let plan = Plan::parse(&survey.toml).unwrap();
+                if plan.undecided().is_empty() {
+                    let key = Key::derived_from(b"a secret of a test");
+                    let _ = apply(&dump[..], &plan, &key, &mut vec![]);
+                }
+            }
+        }
+    }
+}

@@ -1,11 +1,21 @@
 //! Keyed randomness and keyed permutations. Nobody can compute or undo them
 //! without the key, which a run draws and forgets.
 
+use std::hash::Hasher as _;
+
 use blake3::{Hasher, OutputReader};
+use siphasher::sip128::{Hasher128, SipHasher24};
 
 const KEY_BYTES: usize = 32;
 /// The number of rounds of NIST FF1.
 const ROUNDS: u8 = 10;
+/// The digits that one half of a round hash decides. With radices up to a
+/// thousand they are as good as evenly spread.
+const DIGITS_PER_HALF: usize = 3;
+const SMALL_RADIX: u32 = 36;
+const SMALL_DIGITS_PER_HALF: usize = 6;
+const BLOCK: usize = 64;
+const DRAW: usize = 8;
 
 pub(crate) struct Key([u8; KEY_BYTES]);
 
@@ -36,18 +46,20 @@ impl Scope {
     pub(crate) fn dice(&self, value: &[u8]) -> Dice {
         let mut hasher = Hasher::new_keyed(&self.0);
         hasher.update(b"dice").update(value);
-        Dice(hasher.finalize_xof())
+        Dice::new(hasher.finalize_xof())
     }
 
-    /// Replaces digits, each below its own radix, by others. For one context
+    /// Replaces digits, each below its own radix of at most 65,536, by others. For one context
     /// no two inputs have the same output. This is a Feistel network as in
-    /// FF1, with a keyed hash as its round function.
+    /// FF1, with `SipHash` as its round function: a keyed hash made for short
+    /// inputs.
     pub(crate) fn permute(&self, digits: &mut [u32], radix: &[u32], context: &[u8]) {
         assert_eq!(digits.len(), radix.len());
         if let ([digit], [radix]) = (&mut *digits, radix) {
             *digit = self.shuffled(*digit, *radix, context);
             return;
         }
+        let start = self.short_round(context);
         let half = digits.len() / 2;
         let (left_radix, right_radix) = radix.split_at(half);
         for round in 0..ROUNDS {
@@ -57,13 +69,36 @@ impl Scope {
             } else {
                 (right, right_radix, left)
             };
-            let mut hasher = self.round(round, context);
-            for digit in other.iter() {
-                hasher.update(&digit.to_le_bytes());
+            let mut hasher = start;
+            hasher.write_u64(u64::from(round));
+            for digits in other.chunks(3) {
+                let packed = digits
+                    .iter()
+                    .fold(1, |packed, digit| packed << 16 | u64::from(*digit));
+                hasher.write_u64(packed);
             }
-            let mut dice = Dice(hasher.finalize_xof());
-            for (digit, radix) in target.iter_mut().zip(target_radix) {
-                *digit = (*digit + dice.below(*radix)) % radix;
+            let is_small = target_radix.iter().all(|radix| *radix <= SMALL_RADIX);
+            let per_half = if is_small {
+                SMALL_DIGITS_PER_HALF
+            } else {
+                DIGITS_PER_HALF
+            };
+            let parts = target
+                .chunks_mut(per_half * 2)
+                .zip(target_radix.chunks(per_half * 2));
+            for (part, (target, radix)) in parts.enumerate() {
+                let mut hasher = hasher;
+                hasher.write_u64(part as u64);
+                let hash = hasher.finish128();
+                let halves = target.chunks_mut(per_half).zip(radix.chunks(per_half));
+                for ((target, radix), mut rest) in halves.zip([hash.h1, hash.h2]) {
+                    for (digit, radix) in target.iter_mut().zip(radix) {
+                        let radix = u64::from(*radix);
+                        let moved = (u64::from(*digit) + rest % radix) % radix;
+                        *digit = u32::try_from(moved).unwrap_or(0);
+                        rest /= radix;
+                    }
+                }
             }
         }
     }
@@ -93,6 +128,15 @@ impl Scope {
         }
     }
 
+    fn short_round(&self, context: &[u8]) -> SipHasher24 {
+        let mut key = [0; 16];
+        key.copy_from_slice(&self.0[..16]);
+        let mut hasher = SipHasher24::new_with_key(&key);
+        hasher.write_u64(context.len() as u64);
+        hasher.write(context);
+        hasher
+    }
+
     fn round(&self, round: u8, context: &[u8]) -> Hasher {
         let mut hasher = Hasher::new_keyed(&self.0);
         hasher
@@ -104,7 +148,7 @@ impl Scope {
 
     /// The place of a digit after a shuffle of all digits below the radix.
     fn shuffled(&self, digit: u32, radix: u32, context: &[u8]) -> u32 {
-        let mut dice = Dice(self.round(ROUNDS, context).finalize_xof());
+        let mut dice = Dice::new(self.round(ROUNDS, context).finalize_xof());
         let mut place = digit;
         for last in (1..radix).rev() {
             let other = dice.below(last + 1);
@@ -118,12 +162,29 @@ impl Scope {
     }
 }
 
-pub(crate) struct Dice(OutputReader);
+pub(crate) struct Dice {
+    source: OutputReader,
+    block: [u8; BLOCK],
+    used: usize,
+}
 
 impl Dice {
+    fn new(source: OutputReader) -> Self {
+        Self {
+            source,
+            block: [0; BLOCK],
+            used: BLOCK,
+        }
+    }
+
     pub(crate) fn below(&mut self, limit: u32) -> u32 {
-        let mut bytes = [0; 8];
-        self.0.fill(&mut bytes);
+        if self.used == BLOCK {
+            self.source.fill(&mut self.block);
+            self.used = 0;
+        }
+        let mut bytes = [0; DRAW];
+        bytes.copy_from_slice(&self.block[self.used..self.used + DRAW]);
+        self.used += DRAW;
         u32::try_from(u64::from_le_bytes(bytes) % u64::from(limit)).unwrap_or(0)
     }
 

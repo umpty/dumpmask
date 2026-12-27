@@ -111,7 +111,11 @@ impl Watch {
         Ok(Self)
     }
 
-    #[expect(clippy::unnecessary_wraps, reason = "the same on every system")]
+    #[expect(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "the same on every system"
+    )]
     fn remove(self, _: &Path) -> io::Result<()> {
         Ok(())
     }

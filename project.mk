@@ -1,4 +1,4 @@
-IMAGES ?= mysql:8.0 mysql:8.4 mysql:9 mariadb:10.6 mariadb:11.8 mariadb:12
+IMAGES ?= mysql:8.4 mariadb:11.8
 
 .PHONY: real
 

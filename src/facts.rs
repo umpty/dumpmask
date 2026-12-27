@@ -31,6 +31,7 @@ pub(crate) struct Facts {
     json: u64,
     php: u64,
     sentences: u64,
+    numbers: u64,
     /// The lowest and the highest whole number.
     pub(crate) span: Option<(i64, i64)>,
     pub(crate) evidence: Evidence,
@@ -96,6 +97,7 @@ impl Facts {
             .ok()
             .and_then(|text| text.parse::<i64>().ok())
         {
+            self.numbers += 1;
             let (least, most) = self.span.unwrap_or((number, number));
             self.span = Some((least.min(number), most.max(number)));
         }
@@ -161,6 +163,10 @@ impl Facts {
             }
         }
         (self.sentences * 2 > self.filled).then_some((Kind::Sentence, self.sentences))
+    }
+
+    pub(crate) fn is_all_numbers(&self) -> bool {
+        self.numbers == self.filled
     }
 
     /// Whether every value is JSON, so that it can be masked by path.

@@ -218,6 +218,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "siphasher",
  "tempfile",
  "thiserror",
  "toml",
@@ -543,6 +544,12 @@ dependencies = [
  "errno",
  "libc",
 ]
+
+[[package]]
+name = "siphasher"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "strsim"

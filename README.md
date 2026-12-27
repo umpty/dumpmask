@@ -35,7 +35,7 @@ The plan has a decision for every column. It masks what it recognizes and asks w
 [tables.orders]
 id = "keep" # int, a counter of the server
 user_id = "follow users.id" # int, foreign key
-note = "text" # text, looks like free text (3912 of 4100)
+note = "text" # text, looks like free text (3895 of 3895)
 
 [tables.users]
 id = "keep" # int, a counter of the server
@@ -53,7 +53,7 @@ dumpmask apply plan.toml shop.sql -o safe.sql
 ```
 dumpmask: 9100 rows in 2 tables
 dumpmask: copied as it is: orders.id, orders.user_id, users.id, users.level
-dumpmask: left out: 14 comments
+dumpmask: left out: 18 comments
 ```
 
 It works in a pipe as well, and never connects to a database:

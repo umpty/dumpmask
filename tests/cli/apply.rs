@@ -174,6 +174,18 @@ j = \"null\"\np = \"null\"\nl = \"null\"\n",
 }
 
 #[test]
+fn takes_out_comments_between_the_words_of_a_statement() {
+    let dump = "CREATE DATABASE /* Jansen */ d COMMENT 'Jansen';
+CREATE TABLE t (a INT -- Jansen
+, b INT /* Jansen */ COMMENT 'Jansen', KEY k (a) COMMENT 'Jansen') /*!50100 COMMENT 'Jansen' */;
+";
+    let run = apply("[tables.t]\na = \"keep\"\nb = \"keep\"\n", dump);
+    assert_eq!(run.code, Some(0), "{}", run.err);
+    assert!(!run.out.contains("Jansen"), "{}", run.out);
+    assert!(run.err.contains("left out: 7 comments"), "{}", run.err);
+}
+
+#[test]
 fn reads_text_without_backslashes_when_the_dump_says_so() {
     let dump = "CREATE TABLE t (a VARCHAR(30), b INT);
 SET SQL_MODE='NO_BACKSLASH_ESCAPES';

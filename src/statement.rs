@@ -150,6 +150,9 @@ impl<'a> Cursor<'a> {
             Some(Kind::Word | Kind::Number) => self.bytes().to_vec(),
             _ => return Err(self.unexpected()),
         };
+        if name.is_empty() {
+            return Err(self.statement.error("a name is empty"));
+        }
         self.at += 1;
         String::from_utf8(name).map_err(|_| self.statement.error("a name is not UTF-8"))
     }

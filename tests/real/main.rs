@@ -97,7 +97,11 @@ impl Server {
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        panic!("{image} does not answer");
+        let logs = docker(&["logs", "--tail=20", &server.container], b"");
+        panic!(
+            "{image} does not answer: {}",
+            String::from_utf8_lossy(&logs.stderr)
+        );
     }
 
     fn run(&self, program: &str, arguments: &[&str], input: &[u8]) -> Output {

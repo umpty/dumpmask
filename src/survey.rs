@@ -439,7 +439,12 @@ impl Proposal<'_> {
             .or_else(|| name.strip_suffix("id"))
             .or_else(|| name.strip_prefix("id_"))
             .filter(|stem| !stem.is_empty())?;
-        let (least, most) = facts.span?;
+        // A column without values can only be told by its name.
+        let (least, most) = match facts.span {
+            Some(span) => span,
+            None if facts.filled == 0 => (0, i64::MIN),
+            None => return None,
+        };
         self.tables.iter().find_map(|other| {
             let table = other.table.name.table.to_lowercase();
             let is_named = [
@@ -462,7 +467,9 @@ impl Proposal<'_> {
             let target = other.table.name.column(&other.table.columns[place].name);
             let is_within = other.facts[place]
                 .span
-                .is_some_and(|(_, highest)| least >= 0 && most <= highest);
+                .map_or(facts.filled == 0, |(_, highest)| {
+                    least >= 0 && most <= highest
+                });
             let is_itself = other.table.name == seen.table.name
                 && other.table.columns[place].name == column.name;
             let is_same_database = other.table.name.database == seen.table.name.database;
@@ -517,6 +524,12 @@ fn proposed(name: &str, shape: &Shape, kind: Option<Kind>) -> Option<Mask> {
         "apikey",
     ]) {
         return Some(Mask::Code);
+    }
+    if has(&["postal", "postcode", "zip", "zipcode"]) {
+        return Some(Mask::Code);
+    }
+    if has(&["username", "login", "nickname"]) {
+        return Some(Mask::Text);
     }
     if has(&["email", "mail"]) {
         return Some(Mask::Email);

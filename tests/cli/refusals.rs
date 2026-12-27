@@ -102,8 +102,8 @@ fn refuses_a_kept_column_with_data_of_a_person() {
 fn looks_into_kept_code_defaults_and_lists() {
     let plan = "[code]\n\"view v\" = \"keep\"\n[tables.t]\na = \"keep\"\nm = \"keep\"\n";
     for dump in [
-        "CREATE VIEW v AS SELECT 'j@jansen-corp.nl';\n",
-        "CREATE VIEW v AS SELECT 1 /* j@jansen-corp.nl */;\n",
+        "CREATE TABLE t (a INT);\nCREATE VIEW v AS SELECT 'j@jansen-corp.nl';\n",
+        "CREATE TABLE t (a INT);\nCREATE VIEW v AS SELECT 1 /* j@jansen-corp.nl */;\n",
         "CREATE TABLE t (a VARCHAR(30) DEFAULT 'j@jansen-corp.nl');\n",
         "CREATE TABLE t (m ENUM('j@jansen-corp.nl'));\n",
     ] {
@@ -238,6 +238,7 @@ fn refuses_statements_that_it_does_not_know() {
         "/*M!999999\\- Jansen */",
         "CREATE SEQUENCE s COMMENT 'Jansen' x 'Jansen';",
         "DELIMITER $$",
+        "CREATE TABLE `` (a INT);",
         "/* Jansen",
         "\\! ls",
         "CREATE TABLE t (a INT, b INT);",
@@ -287,6 +288,21 @@ fn notices_a_dump_that_ends_early() {
         assert_eq!(run.code, Some(1));
         assert!(run.err.contains("ends early"), "{}", run.err);
     }
+}
+
+#[test]
+fn refuses_a_dump_without_what_the_plan_has() {
+    let plan = "[tables.t]\na = \"text\"\nb = \"keep\"\n[tables.u]\nc = \"keep\"\n";
+    refuses(plan, "", "defines no table");
+    refuses(plan, TABLE, "lacks tables of the plan: u");
+    let whole = format!("-- MySQL dump 10.13\n{TABLE}-- Dump completed\n");
+    let run = apply(plan, &whole);
+    assert_eq!(run.code, Some(0));
+    assert!(
+        run.err.contains("in the plan and not in the dump: u"),
+        "{}",
+        run.err
+    );
 }
 
 #[test]

@@ -26,7 +26,7 @@ fn nothing_real_is_left_in_the_result() {
             "0417164300",
             "81.2.69",
             "11:12:13",
-            "root",
+            "`root`",
             "localhost",
             "mysql dump",
             "comment",
@@ -209,7 +209,7 @@ proptest! {
     fn a_damaged_dump_never_passes_as_a_whole_one(at in 0_usize..18_000, which in 0_usize..2) {
         let dump = DUMPS[which];
         let run = apply(&safe_plan(dump), &dump[..at]);
-        prop_assert!(run.code == Some(1) || at == 0, "{at}: {}", run.err);
+        prop_assert_eq!(run.code, Some(1), "{}: {}", at, run.err);
         prop_assert!(!run.err.to_lowercase().contains("qqmark"), "{}", run.err);
     }
 

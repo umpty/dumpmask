@@ -74,13 +74,14 @@ pub(crate) fn apply(input: impl Read, plan: &Plan, key: &Key, out: impl Write) -
             Item::Insert(statement, insert) => applier.insert(&mut script, &statement, &insert)?,
         }
     }
-    if !script.has_tail() {
+    let has_tail = script.has_tail();
+    if !has_tail {
         applier
             .report
             .notes
             .push("the dump does not say whether it is complete, as one with comments does".into());
     }
-    applier.finish()
+    applier.finish(has_tail)
 }
 
 impl<W: Write> Applier<'_, W> {
@@ -278,7 +279,7 @@ impl<W: Write> Applier<'_, W> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Report> {
+    fn finish(mut self, has_tail: bool) -> Result<Report> {
         self.out.flush().map_err(Error::Write)?;
         for (is_kept, what) in [
             (self.plan.keeps_comments, "comments"),
@@ -306,6 +307,16 @@ impl<W: Write> Applier<'_, W> {
         };
         let absent = self.plan.tables.keys().filter(defined);
         self.report.absent = absent.map(|name| plain(&name.to_string())).collect();
+        if tables.is_empty() && self.report.dropped_tables.is_empty() {
+            return Err(Error::Refused("the dump defines no table".to_owned()));
+        }
+        // Alone each of these can be right. Together they mean a cut off dump.
+        if !has_tail && !self.report.absent.is_empty() {
+            return Err(Error::Refused(format!(
+                "the dump does not say whether it is complete, and lacks tables of the plan: {}",
+                self.report.absent.join(", ")
+            )));
+        }
         for (root, numbers) in &self.numbers {
             check_numbers(root, numbers)?;
         }

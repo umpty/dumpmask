@@ -53,6 +53,8 @@ fn proposes_masks_by_value_and_by_name() {
         ("home_phone", "varchar(20)", "phone"),
         ("home_phone", "varchar(12)", "code"),
         ("city", "varchar(20)", "text"),
+        ("postal_code", "varchar(20)", "code"),
+        ("user_login", "varchar(60) UNIQUE", "text"),
         ("date_of_birth", "date", "date"),
     ] {
         assert_eq!(
@@ -85,6 +87,11 @@ INSERT INTO wp_users VALUES (1),(5);
 INSERT INTO wp_notes VALUES (5,3,2),(1,4,9);
 ";
     let asked = plan(dump);
+    let empty = plan(dump.split("INSERT").next().unwrap());
+    assert!(
+        empty.contains("\nuser_id = \"follow wp_users.id\""),
+        "{empty}"
+    );
     assert!(asked.contains("user_id = \"DECIDE\" # int, 2 values, perhaps follow wp_users.id"));
     let run = run(&["plan", "--mask-undecided"], dump.as_bytes());
     assert!(

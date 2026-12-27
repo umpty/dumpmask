@@ -65,6 +65,8 @@ fn leaves_no_unfinished_file_after_a_signal() {
     let mut child = command(&["apply", &plan, "-", "-o", output.to_str().unwrap()])
         .spawn()
         .unwrap();
+    // Waiting closes the input, and an input that ends is another way to stop.
+    let input = child.stdin.take();
     while place.names().len() < 2 {
         std::thread::yield_now();
     }
@@ -74,6 +76,7 @@ fn leaves_no_unfinished_file_after_a_signal() {
         .unwrap();
     assert!(kill.success());
     let status = child.wait().unwrap();
+    drop(input);
     assert_eq!((status.code(), status.signal()), (Some(143), None));
     assert_eq!(place.names(), ["plan.toml"]);
 }

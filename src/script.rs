@@ -44,6 +44,21 @@ const CODE: &[&str] = &[
     "package body",
     "package",
 ];
+/// What Percona Server writes around the data for one of its engines. These
+/// are always the same, so they are known by every letter.
+const PERCONA: &[&str] = &[
+    "/*!50717 SELECT COUNT(*) INTO @rocksdb_has_p_s_session_variables FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'performance_schema' AND TABLE_NAME = 'session_variables' */;",
+    "/*!50717 SET @rocksdb_get_is_supported = IF (@rocksdb_has_p_s_session_variables, 'SELECT COUNT(*) INTO @rocksdb_is_supported FROM performance_schema.session_variables WHERE VARIABLE_NAME=\\'rocksdb_bulk_load\\'', 'SELECT 0') */;",
+    "/*!50717 PREPARE s FROM @rocksdb_get_is_supported */;",
+    "/*!50717 EXECUTE s */;",
+    "/*!50717 DEALLOCATE PREPARE s */;",
+    "/*!50717 SET @rocksdb_enable_bulk_load = IF (@rocksdb_is_supported, 'SET SESSION rocksdb_bulk_load = 1', 'SET @rocksdb_dummy_bulk_load = 0') */;",
+    "/*!50717 PREPARE s FROM @rocksdb_enable_bulk_load */;",
+    "/*!50112 SET @disable_bulk_load = IF (@is_rocksdb_supported, 'SET SESSION rocksdb_bulk_load = @old_rocksdb_bulk_load', 'SET @dummy_rocksdb_bulk_load = 0') */;",
+    "/*!50112 PREPARE s FROM @disable_bulk_load */;",
+    "/*!50112 EXECUTE s */;",
+    "/*!50112 DEALLOCATE PREPARE s */;",
+];
 /// Statements about the server.
 const SERVER: &[(&str, Server)] = &[
     ("change master", Server::Replication),
@@ -396,6 +411,15 @@ impl<R: Read> Script<R> {
     }
 
     fn meaning(&mut self, statement: &Statement) -> Result<Meaning> {
+        if PERCONA
+            .iter()
+            .any(|known| known.as_bytes() == statement.raw)
+        {
+            return Ok(Meaning::Structure {
+                comments: vec![],
+                about: vec![],
+            });
+        }
         let mut cursor = statement.cursor();
         if cursor.is("set") {
             return self.set(statement);

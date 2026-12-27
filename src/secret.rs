@@ -15,7 +15,8 @@ const DIGITS_PER_HALF: usize = 3;
 const SMALL_RADIX: u32 = 36;
 const SMALL_DIGITS_PER_HALF: usize = 6;
 const BLOCK: usize = 64;
-const DRAW: usize = 8;
+/// Four bytes are evenly spread over the few choices that there are here.
+const DRAW: usize = 4;
 
 pub(crate) struct Key([u8; KEY_BYTES]);
 
@@ -185,7 +186,7 @@ impl Dice {
         let mut bytes = [0; DRAW];
         bytes.copy_from_slice(&self.block[self.used..self.used + DRAW]);
         self.used += DRAW;
-        u32::try_from(u64::from_le_bytes(bytes) % u64::from(limit)).unwrap_or(0)
+        u32::from_le_bytes(bytes) % limit
     }
 
     pub(crate) fn bit(&mut self) -> u8 {

@@ -1,4 +1,4 @@
-use super::{Place, command, run};
+use super::{command, run};
 
 #[test]
 fn explains_itself() {
@@ -56,6 +56,8 @@ fn stops_quietly_when_nobody_reads_on() {
 #[cfg(unix)]
 fn leaves_no_unfinished_file_after_a_signal() {
     use std::os::unix::process::ExitStatusExt;
+
+    use super::Place;
 
     let place = Place::new();
     let plan = place.file("plan.toml", b"version = 1\n[tables.t]\na = \"number\"\n");

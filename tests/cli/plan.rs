@@ -158,6 +158,17 @@ CREATE TABLE user (a INT);
 }
 
 #[test]
+fn asks_about_code_when_one_of_two_with_the_same_name_holds_text() {
+    let harmless = "CREATE VIEW v AS SELECT id FROM t;\n";
+    let real = "CREATE VIEW v AS SELECT 'Jansen';\n";
+    for views in [[harmless, real], [real, harmless]] {
+        let plan = plan(&format!("CREATE TABLE t (id INT);\n{}", views.concat()));
+        assert_eq!(plan.matches("\"view v\"").count(), 1);
+        assert!(plan.contains("\"view v\" = \"DECIDE\""), "{plan}");
+    }
+}
+
+#[test]
 fn writes_a_file_and_never_over_one() {
     let place = Place::new();
     let dump = place.file("dump.sql", b"CREATE TABLE t (a INT);\n");

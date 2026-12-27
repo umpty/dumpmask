@@ -326,6 +326,11 @@ impl Table {
         pending: &mut Vec<Pending>,
     ) -> Result<()> {
         let name = cursor.name()?;
+        if self.column(&name).is_some() {
+            return Err(cursor
+                .statement
+                .error("this definition has two columns with the same name"));
+        }
         let kind = String::from_utf8_lossy(cursor.bytes()).to_lowercase();
         if cursor.kind() != Some(Kind::Word) {
             return Err(cursor.unexpected());

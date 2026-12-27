@@ -241,6 +241,7 @@ fn refuses_statements_that_it_does_not_know() {
         "/* Jansen",
         "\\! ls",
         "CREATE TABLE t (a INT, b INT);",
+        "CREATE TABLE u (a INT, A INT);",
     ] {
         let dump = format!("{TABLE}{more}\n");
         let run = apply(plan, &dump);

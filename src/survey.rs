@@ -58,7 +58,7 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
     let mut script = Script::new(input);
     let mut tables: Vec<Seen> = vec![];
     let mut places: HashMap<TableName, usize> = HashMap::new();
-    let mut code: Vec<(String, &str, String)> = vec![];
+    let mut code: Vec<Part> = vec![];
     let mut server: BTreeMap<Server, usize> = BTreeMap::new();
     let mut undefined: BTreeSet<TableName> = BTreeSet::new();
     while let Some(item) = script.next()? {
@@ -75,7 +75,7 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
                         (_, true) => (DECIDE, "holds text: keep or drop"),
                         (_, false) => (DECIDE, "holds text: keep is the only choice"),
                     };
-                    code.push((part.title.clone(), decision, reason.to_owned()));
+                    add_code(&mut code, (part.title.clone(), decision, reason.to_owned()));
                 }
                 let facts = table.columns.iter().map(|_| Facts::default()).collect();
                 if places.insert(table.name.clone(), tables.len()).is_some() {
@@ -94,7 +94,7 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
                 } else {
                     (DECIDE, "holds text or comments: keep or drop")
                 };
-                code.push((routine.title, decision, reason.to_owned()));
+                add_code(&mut code, (routine.title, decision, reason.to_owned()));
             }
             Item::Statement(_, Meaning::Server(kind)) => *server.entry(kind).or_default() += 1,
             Item::Statement(..) | Item::Plain(_) | Item::Comment(_) => {}
@@ -141,6 +141,19 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
         );
     }
     Ok(survey)
+}
+
+/// The title, the decision and the reason for a piece of code.
+type Part = (String, &'static str, String);
+
+/// Adds code to the list. Where two pieces have the same title, the one that
+/// needs a decision is the one that counts.
+fn add_code(code: &mut Vec<Part>, part: Part) {
+    match code.iter_mut().find(|(title, _, _)| *title == part.0) {
+        Some(known) if part.1 == DECIDE => *known = part,
+        Some(_) => {}
+        None => code.push(part),
+    }
 }
 
 fn is_system(database: Option<&str>) -> bool {
@@ -221,7 +234,7 @@ struct Proposal<'a> {
 }
 
 impl Proposal<'_> {
-    fn write(&self, code: &[(String, &str, String)], server: &BTreeMap<Server, usize>) -> Survey {
+    fn write(&self, code: &[Part], server: &BTreeMap<Server, usize>) -> Survey {
         let mut survey = Survey {
             toml: String::new(),
             columns: 0,

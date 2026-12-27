@@ -188,7 +188,7 @@ INSERT INTO t VALUES ('C:\\',1),('it''s',2);
 
 #[test]
 fn copies_every_byte_when_everything_is_kept() {
-    let dump = "/*M!999999\\- enable the sandbox mode */ \n-- a\n\n\n# b\nCREATE TABLE t (a INT, \
+    let dump = "/*M!999999\\- enable the sandbox mode */ \n-- a\n\n\n# b\nCREATE SEQUENCE q START WITH 88;\nDO SETVAL(q, 5, 0);\nCREATE TABLE t (a INT, \
 b TEXT, PRIMARY KEY (a)) /* c */ COMMENT='d';\n INSERT  INTO t (b, a) VALUES ( 'x\\0\\Z' ,\n -5 ),\
 (_utf8mb4 'y',0x41), (NULL, DEFAULT);\n/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`b`*/ /*!50003 \
 TRIGGER t BEFORE INSERT ON t FOR EACH ROW SET @a = 'z' */;\nCHANGE MASTER TO MASTER_LOG_POS=4;\n";
@@ -198,8 +198,7 @@ TRIGGER t BEFORE INSERT ON t FOR EACH ROW SET @a = 'z' */;\nCHANGE MASTER TO MAS
     );
     let run = apply(&plan, dump);
     assert_eq!((run.code, run.out.as_str()), (Some(0), dump), "{}", run.err);
-    let named =
-        "copied as it is: t.a, t.b, trigger t, comments, definers, statements about the server";
+    let named = "copied as it is: sequence q, t.a, t.b, trigger t, comments, definers, statements about the server";
     assert!(run.err.contains(named), "{}", run.err);
 }
 

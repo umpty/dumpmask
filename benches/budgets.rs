@@ -3,6 +3,7 @@
 //! Uses a dump of 1 GB in `target/budgets`, which is made on the first run.
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -118,7 +119,8 @@ UNIQUE KEY `email` (`email`));"
         while statement.len() < STATEMENT {
             number += 1;
             let (month, day) = (number % 12 + 1, number % 28 + 1);
-            statement += &format!(
+            _ = write!(
+                statement,
                 "({number},'user{number}@corp{}.nl','Person {number} Lastname','{:09}',\
 '19{:02}-{month:02}-{day:02}','2024-{month:02}-{day:02} 11:{:02}:13',{},{}.{:02},\
 'lorem ipsum dolor {number} sit amet consectetur adipiscing elit sed do eiusmod tempor',\

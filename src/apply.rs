@@ -74,6 +74,12 @@ pub(crate) fn apply(input: impl Read, plan: &Plan, key: &Key, out: impl Write) -
             Item::Insert(statement, insert) => applier.insert(&mut script, &statement, &insert)?,
         }
     }
+    if !script.has_tail() {
+        applier
+            .report
+            .notes
+            .push("the dump does not say whether it is complete, as one with comments does".into());
+    }
     applier.finish()
 }
 
@@ -110,6 +116,7 @@ impl<W: Write> Applier<'_, W> {
     fn drops(&self, about: &About) -> bool {
         match about {
             About::Table(table) => self.plan.extent(table) == Extent::Nothing,
+            About::Sequence(_) => false,
             About::Code(title) => self.plan.code.get(title) == Some(&Choice::Drop),
         }
     }
@@ -124,7 +131,12 @@ impl<W: Write> Applier<'_, W> {
                 self.report.dropped_tables.insert(table.name);
                 return Ok(());
             }
-            Meaning::Structure { comments, .. } => {
+            Meaning::Structure { comments, about } => {
+                for about in &about {
+                    if let About::Sequence(title) = about {
+                        self.report.kept.push(plain(title));
+                    }
+                }
                 if !self.plan.keeps_comments {
                     self.report.comments += comments.len();
                     edits.extend(comments.into_iter().map(|range| (range, vec![])));
@@ -481,7 +493,7 @@ mod tests {
         let keep = "keep email phone iban card json php binary";
         let mut text = String::from("version = 1\n[settings]\n");
         for setting in ["comments", "definers", "server"] {
-            text += &format!("{setting} = \"keep\"\n");
+            text.extend([setting, " = \"keep\"\n"]);
         }
         let mut plan = Plan::parse(&text).unwrap();
         let Decision::Keep(accepted) = Decision::parse(keep).unwrap() else {
@@ -513,11 +525,7 @@ mod tests {
                     plan.code
                         .insert(routine.title, Choice::Keep(accepted.clone()));
                 }
-                Item::Insert(..) => {
-                    if script.rows(&mut Nothing).is_err() {
-                        break;
-                    }
-                }
+                Item::Insert(..) if script.rows(&mut Nothing).is_err() => break,
                 _ => {}
             }
         }

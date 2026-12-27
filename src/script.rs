@@ -77,6 +77,8 @@ pub(crate) enum Item {
 pub(crate) enum About {
     Table(TableName),
     Code(String),
+    /// A counter with a real number in it.
+    Sequence(String),
 }
 
 pub(crate) struct Insert {
@@ -171,6 +173,11 @@ impl<R: Read> Script<R> {
             has_tail: false,
             scratch: vec![],
         }
+    }
+
+    /// Whether the dump says itself that it is complete.
+    pub(crate) fn has_tail(&self) -> bool {
+        self.has_tail
     }
 
     pub(crate) fn next(&mut self) -> Result<Option<Item>> {
@@ -455,7 +462,13 @@ impl<R: Read> Script<R> {
             }
         }
         if cursor.take("sequence") {
-            return structure(statement, &cursor);
+            cursor.take("if not exists");
+            let name = cursor.table_name(database)?;
+            structure(statement, &cursor)?;
+            return Ok(Meaning::Structure {
+                comments: vec![],
+                about: vec![About::Sequence(format!("sequence {name}"))],
+            });
         }
         if cursor.is("table") || cursor.is("temporary") {
             let is_stand_in =

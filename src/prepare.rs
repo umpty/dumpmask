@@ -293,14 +293,21 @@ impl<W: Write> Applier<'_, W> {
     }
 
     /// Checks that a reference holds after both sides are masked.
-    fn check_references(&self, table: &Table, problems: &mut Vec<String>) {
+    fn check_references(&mut self, table: &Table, problems: &mut Vec<String>) {
         for reference in &table.references {
-            let Some(target_plan) = self.plan.tables.get(&reference.table) else {
+            let Some(target_table) = self.plan.known(&reference.table) else {
+                let (from, to) = (table.name.to_string(), reference.table.to_string());
+                self.report.notes.push(format!(
+                    "{} refers to {}, which is not in the dump",
+                    plain(&from),
+                    plain(&to)
+                ));
                 continue;
             };
+            let has_rows = self.plan.extent(target_table) == Extent::Everything;
             for (column, target) in reference.columns.iter().zip(&reference.targets) {
                 let child = table.name.column(column).folded();
-                let parent = reference.table.column(target).folded();
+                let parent = target_table.column(target).folded();
                 let Ok(own) = self.plan.root(&child) else {
                     continue;
                 };
@@ -311,11 +318,11 @@ impl<W: Write> Applier<'_, W> {
                     .plan
                     .root(&parent)
                     .is_ok_and(|other| own.0 == other.0 || (is_kept(own.1) && is_kept(other.1)));
-                if is_null || (holds && target_plan.has_rows()) {
+                if is_null || (holds && has_rows) {
                     continue;
                 }
                 let (child, parent) = (plain(&child.to_string()), plain(&parent.to_string()));
-                problems.push(if target_plan.has_rows() {
+                problems.push(if has_rows {
                     format!("{child} refers to {parent}: write \"follow {parent}\"")
                 } else {
                     format!("{child} refers to {parent}, whose rows are left out: write \"null\"")

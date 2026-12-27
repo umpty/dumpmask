@@ -80,11 +80,9 @@ fn refuses_a_kept_column_with_data_of_a_person() {
         "{TABLE}INSERT INTO t VALUES {};\n",
         cards.trim_end_matches(',')
     );
-    refuses(
-        "[tables.t]\na = \"keep\"\nb = \"keep\"\n",
-        &dump,
-        "card numbers",
-    );
+    let plan = "[tables.t]\na = \"keep\"\nb = \"keep\"\n";
+    refuses(plan, &dump, "card numbers");
+    refuses(plan, &dump, "written already, with these values: remove it");
     let place = Place::new();
     let plan = place.file(
         "plan.toml",
@@ -97,6 +95,7 @@ fn refuses_a_kept_column_with_data_of_a_person() {
     );
     assert_eq!(run.code, Some(1));
     assert_eq!(place.names(), ["plan.toml"]);
+    assert!(!run.err.contains("written already"), "{}", run.err);
 }
 
 #[test]
@@ -181,6 +180,18 @@ INSERT INTO a VALUES (1);
         assert_eq!(apply(&plan("id = \"number\"", child), dump).code, Some(0));
     }
     assert_eq!(apply(&plan("id = \"keep\"", "keep"), dump).code, Some(0));
+    let lower = dump
+        .replace("TABLE a", "TABLE A")
+        .replace("INTO a", "INTO A");
+    let upper = plan("id = \"number\"", "number").replace("tables.a", "tables.A");
+    refuses(&upper, &lower, "write \"follow A.id\"");
+    let elsewhere = dump.replace("REFERENCES a", "REFERENCES z");
+    let run = apply(&plan("id = \"keep\"", "keep"), &elsewhere);
+    assert!(
+        run.err.contains("b refers to z, which is not in the dump"),
+        "{}",
+        run.err
+    );
     refuses(
         "[tables.t]\na = \"random\"\nb = \"follow t.a\"\n",
         "CREATE TABLE t (a TINYINT(1), b TINYINT(1));\n",
@@ -224,6 +235,8 @@ fn refuses_statements_that_it_does_not_know() {
         "INSERT INTO t VALUES ('Jansen',1)",
         "INSERT INTO t VALUES ('Jansen",
         "'Jansen';",
+        "/*M!999999\\- Jansen */",
+        "CREATE SEQUENCE s COMMENT 'Jansen' x 'Jansen';",
         "DELIMITER $$",
         "/* Jansen",
         "\\! ls",

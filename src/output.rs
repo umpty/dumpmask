@@ -41,6 +41,10 @@ impl Output {
         })
     }
 
+    pub(crate) fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+
     pub(crate) fn writer(&self) -> Box<dyn Write + '_> {
         match self {
             Self::Standard => Box::new(io::stdout().lock()),

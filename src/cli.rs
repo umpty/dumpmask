@@ -309,7 +309,12 @@ fn run_apply(arguments: &ApplyArguments) -> Result<(), Error> {
     let report = apply(open(&arguments.dump)?, &plan, &key, writer)?;
     complain(&report);
     if !report.is_good() {
-        return Err(Error::Refused(report.problems().join("\n")));
+        let mut problems = report.problems().to_vec();
+        if output.is_standard() {
+            problems
+                .push("the result was written already, with these values: remove it".to_owned());
+        }
+        return Err(Error::Refused(problems.join("\n")));
     }
     output.finish()
 }

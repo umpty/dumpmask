@@ -191,15 +191,17 @@ fn roots(tables: &[Seen]) -> HashMap<ColumnName, ColumnName> {
     };
     for seen in tables {
         for reference in &seen.table.references {
-            if !tables
-                .iter()
-                .any(|other| other.table.name == reference.table)
-            {
+            let known = |exact: bool| {
+                tables.iter().map(|other| &other.table.name).find(|name| {
+                    **name == reference.table || (!exact && name.is_like(&reference.table))
+                })
+            };
+            let Some(target_table) = known(true).or_else(|| known(false)) else {
                 continue;
-            }
+            };
             for (column, target) in reference.columns.iter().zip(&reference.targets) {
                 let child = find(&parents, &seen.table.name.column(column).folded());
-                let parent = find(&parents, &reference.table.column(target).folded());
+                let parent = find(&parents, &target_table.column(target).folded());
                 if child != parent {
                     parents.insert(child, parent);
                 }

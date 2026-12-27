@@ -23,6 +23,8 @@ pub(crate) struct Report {
     pub(crate) dropped_code: Vec<String>,
     /// Tables of the plan that the dump does not have.
     pub(crate) absent: Vec<String>,
+    /// What the reader should know besides.
+    pub(crate) notes: Vec<String>,
     /// Real data that may have come through.
     pub(crate) problems: Vec<String>,
 }
@@ -100,6 +102,9 @@ impl Display for Report {
             if !names.is_empty() {
                 writeln!(out, "{title}: {}", names.join(", "))?;
             }
+        }
+        for note in &self.notes {
+            writeln!(out, "{note}")?;
         }
         Ok(())
     }

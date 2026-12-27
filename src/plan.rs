@@ -62,6 +62,16 @@ impl TablePlan {
 }
 
 impl Plan {
+    /// The name under which the plan knows a table. Servers that ignore case
+    /// write it in lowercase where another table refers to it.
+    pub(crate) fn known(&self, table: &TableName) -> Option<&TableName> {
+        let exact = self.tables.get_key_value(table).map(|(name, _)| name);
+        exact.or_else(|| {
+            let mut names = self.tables.keys();
+            names.find(|name| name.is_like(table))
+        })
+    }
+
     pub(crate) fn extent(&self, table: &TableName) -> Extent {
         self.tables
             .get(table)

@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 const CHUNK: usize = 256 * 1024;
 /// The largest packet that a server accepts, so no value can be larger.
 const LARGEST_TOKEN: usize = 1 << 30;
-const SANDBOX: &[u8] = b"/*M!999999\\-";
+const SANDBOX: &[u8] = b"/*M!999999\\- enable the sandbox mode */";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -225,7 +225,7 @@ impl<R: Read> Lexer<R> {
 
     fn block(&mut self) -> Result<(Kind, usize)> {
         if self.starts_with(SANDBOX)? {
-            return Ok((Kind::Sandbox, self.until(SANDBOX.len(), b"*/")?));
+            return Ok((Kind::Sandbox, SANDBOX.len()));
         }
         let digits = if self.starts_with(b"/*!")? {
             3
@@ -371,7 +371,7 @@ mod tests {
         Ok(found)
     }
 
-    const SAMPLE: &str = "/*M!999999\\- enable */ \n-- c\n--x\n/*!50003 SET a='it''s \\' ;'*/;\
+    const SAMPLE: &str = "/*M!999999\\- enable the sandbox mode */ \n-- c\n--x\n/*!50003 SET a='it''s \\' ;'*/;\
         #y\nINSERT `a``b` VALUES (-1.5e-10,0x1e+2,\"q\"\"\",_binary 'z\\\\');/**/";
 
     #[test]
@@ -381,7 +381,7 @@ mod tests {
         let joined: String = found.iter().map(|(_, text)| text.as_str()).collect();
         assert_eq!(joined, SAMPLE);
         let has = |kind, text: &str| assert!(found.contains(&(kind, text.into())), "{text}");
-        has(Kind::Sandbox, "/*M!999999\\- enable */");
+        has(Kind::Sandbox, "/*M!999999\\- enable the sandbox mode */");
         has(Kind::Comment, "-- c\n");
         has(Kind::Symbol(b'-'), "-");
         has(Kind::Open, "/*!50003");
@@ -397,7 +397,15 @@ mod tests {
 
     #[test]
     fn refuses_what_does_not_end() {
-        for input in ["'a", "'a\\'", "`a", "/* a", "\\! ls", "a\u{0}b"] {
+        for input in [
+            "/*M!999999\\- x */",
+            "'a",
+            "'a\\'",
+            "`a",
+            "/* a",
+            "\\! ls",
+            "a\u{0}b",
+        ] {
             assert!(tokens(input.as_bytes()).is_err(), "{input}");
         }
         let error = tokens("a\n\nb 'c".as_bytes()).unwrap_err().to_string();

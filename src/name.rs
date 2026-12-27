@@ -23,6 +23,11 @@ impl TableName {
         }
     }
 
+    /// Whether two names differ in case only.
+    pub(crate) fn is_like(&self, other: &Self) -> bool {
+        self.to_string().to_lowercase() == other.to_string().to_lowercase()
+    }
+
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let mut parts = split(text)?;
         let table = parts.pop()?;

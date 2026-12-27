@@ -105,7 +105,14 @@ impl Server {
     }
 
     fn run(&self, program: &str, arguments: &[&str], input: &[u8]) -> Output {
-        let mut all = vec!["exec", "--interactive", &self.container, program];
+        // The clients sign in under the name of the user that runs them.
+        let mut all = vec![
+            "exec",
+            "--interactive",
+            "--user=root",
+            &self.container,
+            program,
+        ];
         all.extend(arguments);
         docker(&all, input)
     }

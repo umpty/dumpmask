@@ -1,0 +1,58 @@
+name: prove
+
+on:
+  pull_request:
+    paths: ["src/**", "tests/real/**", "benches/**", "Cargo.lock", ".github/workflows/prove.yml"]
+  schedule:
+    - cron: "23 4 * * 4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prove-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        images:
+          - mysql:8.0.28 mysql:8.0.46 mysql:8.4.13
+          - mysql:9.7.4 mysql:26.10.0 percona/percona-server:8.4.13-13
+          - mariadb:10.6.28 mariadb:10.11.20 mariadb:11.4.14
+          - mariadb:11.8.10 mariadb:12.3.4 mariadb:13.1.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: make real IMAGES="$IMAGES"
+        env:
+          IMAGES: ${{ matrix.images }}
+
+  damage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo test --locked --release --lib changed_dump
+        env:
+          PROPTEST_CASES: 50000
+
+  budgets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: cargo bench --locked --bench budgets

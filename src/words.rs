@@ -1,0 +1,67 @@
+//! Invented words and names.
+
+use crate::secret::Dice;
+
+const STARTS: &[&str] = &[
+    "b", "br", "d", "dr", "f", "fl", "g", "gr", "h", "j", "k", "kl", "l", "m", "n", "p", "pl", "r",
+    "s", "sl", "st", "t", "tr", "v", "w", "z",
+];
+const VOWELS: &[&str] = &["a", "e", "i", "o", "u", "ee", "oo", "ai"];
+const ENDS: &[&str] = &["", "", "", "n", "r", "l", "s", "m", "t"];
+
+const FIRST_NAMES: &[&str] = &[
+    "Abel", "Ada", "Alma", "Amir", "Anouk", "Arno", "Astrid", "Basil", "Bea", "Boris", "Carla",
+    "Cato", "Clara", "Dario", "Dina", "Edda", "Elias", "Emma", "Enzo", "Fatima", "Felix", "Femke",
+    "Flora", "Gina", "Gustav", "Hanna", "Hugo", "Ida", "Imran", "Ines", "Ivo", "Jada", "Jonas",
+    "Joris", "Kaya", "Kim", "Lars", "Leila", "Leo", "Lina", "Lotte", "Luca", "Magda", "Malik",
+    "Mara", "Mila", "Nadia", "Nico", "Nora", "Olga", "Omar", "Oscar", "Petra", "Quinn", "Rosa",
+    "Ruben", "Samira", "Sem", "Tara", "Timo", "Uma", "Vera", "Wout", "Yara",
+];
+const LAST_NAME_STARTS: &[&str] = &[
+    "Alder", "Birch", "Brand", "Cold", "Dorn", "Elm", "Fern", "Glen", "Green", "Hale", "Hazel",
+    "Heron", "Iron", "Kestrel", "Lind", "Marsh", "Moor", "North", "Oak", "Pine", "Quill", "Raven",
+    "Reed", "Rook", "Sand", "Stern", "Stone", "Thorn", "Vale", "West", "Willow", "Winter",
+];
+const LAST_NAME_ENDS: &[&str] = &[
+    "beck", "berg", "bourne", "bridge", "by", "dale", "feld", "ford", "gate", "ham", "hurst",
+    "ley", "man", "mere", "stad", "ton",
+];
+
+/// Letters and digits that are not mistaken for one another, 32 of them.
+const TAG_LETTERS: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz023456789";
+/// 65 bits: among ten million values two are the same once in half a million
+/// runs.
+pub(crate) const TAG_LENGTH: usize = 13;
+
+pub(crate) fn first_name(dice: &mut Dice) -> String {
+    dice.pick(FIRST_NAMES).to_owned()
+}
+
+pub(crate) fn last_name(dice: &mut Dice) -> String {
+    dice.pick(LAST_NAME_STARTS).to_owned() + dice.pick(LAST_NAME_ENDS)
+}
+
+pub(crate) fn tag(dice: &mut Dice, length: usize) -> String {
+    (0..length)
+        .map(|_| char::from(TAG_LETTERS[dice.below(32) as usize]))
+        .collect()
+}
+
+/// Appends invented words until the text has exactly this many characters.
+pub(crate) fn fill(text: &mut String, length: usize, dice: &mut Dice) {
+    while text.len() < length {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        for _ in 0..=dice.below(3) {
+            text.push_str(dice.pick(STARTS));
+            text.push_str(dice.pick(VOWELS));
+        }
+        text.push_str(dice.pick(ENDS));
+    }
+    text.truncate(length);
+    if text.ends_with(' ') {
+        text.pop();
+        text.push('a');
+    }
+}

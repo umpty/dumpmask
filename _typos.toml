@@ -1,0 +1,9 @@
+[default.extend-words]
+adres = "adres"
+ba = "ba"
+feld = "feld"
+ines = "ines"
+mobiel = "mobiel"
+
+[files]
+extend-exclude = ["tests/cli/*.sql"]

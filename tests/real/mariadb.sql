@@ -1,0 +1,9 @@
+USE shop;
+CREATE TABLE only_mariadb (
+  a INET6 PRIMARY KEY,
+  b VARCHAR(30) DEFAULT CONCAT('QQMARK', 'x'),
+  c INT INVISIBLE,
+  d INT DEFAULT (1 + 2)
+);
+INSERT INTO only_mariadb (a, b, c, d) VALUES ('2a00::1', 'QQMARK', 88776655, 3), ('::ffff:81.2.69.142', DEFAULT, 1, NULL);
+CREATE SEQUENCE numbers START WITH 88 INCREMENT BY 2;

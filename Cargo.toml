@@ -8,6 +8,19 @@ license = "MIT"
 repository = "https://github.com/umpty/dumpmask"
 
 [dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["std", "pure"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "wrap_help"] }
+clap_complete = "4.6.12"
+clap_mangen = "0.3.4"
+getrandom = "0.4.4"
+memchr = "2.8.4"
+serde = { version = "1.0.230", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "arbitrary_precision"] }
+siphasher = "1.0.5"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+toml = "1.2.3"
+unicode-normalization = "0.1.26"
 
 [lints.rust]
 unsafe_code = "deny"
@@ -38,7 +51,20 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
 strip = "debuginfo"
+
+[dev-dependencies]
+proptest = "1.12.0"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"
+
+[[bench]]
+name = "budgets"
+harness = false

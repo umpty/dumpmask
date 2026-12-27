@@ -1,0 +1,11 @@
+[default.extend-words]
+adres = "adres"
+feld = "feld"
+ines = "ines"
+mobiel = "mobiel"
+
+[default.extend-identifiers]
+BA20BE16BG22BH22BR29BY28CH21CR22CY28CZ24DE22 = "BA20BE16BG22BH22BR29BY28CH21CR22CY28CZ24DE22"
+
+[files]
+extend-exclude = ["tests/cli/*.sql"]

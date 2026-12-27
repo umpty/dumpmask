@@ -1,0 +1,383 @@
+//! Turns the definition of a table and the plan for it into what happens to
+//! each value.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+
+use crate::apply::{Action, Applier, Ready, ReadyColumn};
+use crate::decision::{Decision, Mask, fitting};
+use crate::detect::Finding;
+use crate::error::Result;
+use crate::evidence::Evidence;
+use crate::json::{self, Leaf};
+use crate::mask::{Masker, renamed_member};
+use crate::name::{ColumnName, TableName, plain};
+use crate::plan::{Choice, ColumnPlan, Extent};
+use crate::shape::Shape;
+use crate::statement::{Edits, Statement};
+use crate::table::{Code, Column, Table};
+use crate::value::Value;
+
+/// Shorter parts of a value are soon the same.
+const SHORTEST_PREFIX: u64 = 13;
+
+/// What was asked, or why it cannot be.
+type Outcome<T> = std::result::Result<T, String>;
+
+impl<W: Write> Applier<'_, W> {
+    /// Reads the definition of a table and prepares its columns.
+    pub(crate) fn define(&mut self, statement: &Statement, table: &Table) -> Result<Edits> {
+        let mut edits = Edits::new();
+        let mut problems = vec![];
+        if !self.plan.keeps_comments {
+            self.report.comments += table.comments.len();
+            edits.extend(table.comments.iter().map(|range| (range.clone(), vec![])));
+            self.inner_comments(statement, &mut edits);
+        }
+        for code in &table.code {
+            match self.table_code(statement, code) {
+                Ok(true) => {}
+                Ok(false) => edits.push((code.range.clone(), vec![])),
+                Err(problem) => problems.push(problem),
+            }
+        }
+        let has_rows = self.plan.extent(&table.name) == Extent::Everything;
+        if !has_rows {
+            self.report.emptied.push(plain(&table.name.to_string()));
+        }
+        let mut columns = Vec::with_capacity(table.columns.len());
+        for column in &table.columns {
+            match self.prepare(table, column, has_rows, &mut edits) {
+                Ok(action) => columns.push(ReadyColumn {
+                    name: column.name.clone(),
+                    shape: column.shape.clone(),
+                    action,
+                    evidence: Evidence::default(),
+                    inside: BTreeSet::new(),
+                }),
+                Err(problem) => {
+                    let name = table.name.column(&column.name).to_string();
+                    problems.push(format!("{} {problem}", plain(&name)));
+                }
+            }
+        }
+        if has_rows {
+            self.check_references(table, &mut problems);
+        }
+        if !problems.is_empty() {
+            return Err(statement.error(problems.join("\n")));
+        }
+        for column in &mut columns {
+            if let Action::Computed = column.action {
+                let is_copied = table.columns.iter().all(|other| {
+                    other.is_computed
+                        || matches!(
+                            self.whole(&table.name, &other.name),
+                            Some(Decision::Keep(_))
+                        )
+                });
+                if is_copied {
+                    column.action = Action::Keep;
+                }
+            }
+        }
+        let ready = Ready {
+            name: table.name.clone(),
+            columns,
+            has_rows,
+        };
+        if self.tables.insert(table.name.clone(), ready).is_some() {
+            return Err(statement.error(format!(
+                "{} is defined a second time",
+                plain(&table.name.to_string())
+            )));
+        }
+        Ok(edits)
+    }
+
+    /// Decides on a part of a definition. Returns whether it stays.
+    fn table_code(&mut self, statement: &Statement, code: &Code) -> Outcome<bool> {
+        let accepted = match self.plan.code.get(&code.title) {
+            Some(Choice::Drop) if code.can_drop => {
+                self.report.dropped_code.push(plain(&code.title));
+                return Ok(false);
+            }
+            Some(Choice::Drop) => {
+                return Err(format!("{} cannot be left out", plain(&code.title)));
+            }
+            Some(Choice::Keep(accepted)) => accepted.as_slice(),
+            _ if code.is_harmless && !code.is_check => return Ok(true),
+            _ => {
+                return Err(format!(
+                    "the plan has no decision for {}",
+                    plain(&code.title)
+                ));
+            }
+        };
+        self.keep_code(statement, &code.title, &code.range, accepted);
+        Ok(true)
+    }
+
+    fn whole(&self, table: &TableName, column: &str) -> Option<&Decision> {
+        match self.plan.root(&table.column(column)).ok()?.1 {
+            ColumnPlan::Whole(decision) => Some(decision),
+            ColumnPlan::Paths(_) => None,
+        }
+    }
+
+    /// Prepares one column and changes its definition. The error goes behind
+    /// the name of the column.
+    fn prepare(
+        &mut self,
+        table: &Table,
+        column: &Column,
+        has_rows: bool,
+        edits: &mut Edits,
+    ) -> Outcome<Action> {
+        let name = table.name.column(&column.name).folded();
+        let (root, decision) = self.decide(&name, column, has_rows)?;
+        let decision = match decision {
+            ColumnPlan::Paths(paths) => return self.by_path(&name, table, column, paths, edits),
+            ColumnPlan::Whole(decision) => decision,
+        };
+        if column.is_computed != (decision == Decision::Computed) {
+            return Err(if column.is_computed {
+                "is filled in by the server: write \"computed\"".to_owned()
+            } else {
+                "is not filled in by the server, so \"computed\" does not fit".to_owned()
+            });
+        }
+        match decision {
+            Decision::Computed => Ok(Action::Computed),
+            Decision::Keep(accepted) => {
+                if has_rows {
+                    self.report.kept.push(plain(&name.to_string()));
+                }
+                self.look_at_definition(&name, column, &accepted);
+                Ok(Action::Keep)
+            }
+            Decision::Mask(mask) => self.masked(mask, &root, table, column, has_rows, edits),
+            Decision::Follow(_) | Decision::Undecided => Err("has no decision".to_owned()),
+        }
+    }
+
+    /// Finds the decision for a column, and the column that it comes from.
+    fn decide(
+        &self,
+        name: &ColumnName,
+        column: &Column,
+        has_rows: bool,
+    ) -> Outcome<(ColumnName, ColumnPlan)> {
+        let table = self.plan.tables.get(&name.table);
+        let own = table.and_then(|table| table.columns.get(&name.column));
+        if has_rows {
+            own.ok_or("is not in the plan")?;
+            let (root, decision) = self.plan.root(name)?;
+            return Ok((root, decision.clone()));
+        }
+        // Without rows only the definition can hold a real value.
+        let decision = match own {
+            Some(ColumnPlan::Whole(keep @ Decision::Keep(_))) => keep.clone(),
+            _ if column.is_computed => Decision::Computed,
+            _ => Decision::Mask(fitting(&column.shape, false)),
+        };
+        Ok((name.clone(), ColumnPlan::Whole(decision)))
+    }
+
+    fn by_path(
+        &mut self,
+        name: &ColumnName,
+        table: &Table,
+        column: &Column,
+        paths: BTreeMap<String, Decision>,
+        edits: &mut Edits,
+    ) -> Outcome<Action> {
+        if !matches!(
+            column.shape,
+            Shape::Json | Shape::Text(_) | Shape::Binary(_)
+        ) {
+            return Err("holds no JSON".to_owned());
+        }
+        let mut leaves = BTreeMap::new();
+        for (path, decision) in paths {
+            let shown = format!("{name} at {path}");
+            let leaf = match decision {
+                Decision::Mask(mask) => {
+                    let scope = self.key.scope(&scope_name(mask, &shown));
+                    Leaf::Mask(Box::new(json::leaf_masker(mask, scope)))
+                }
+                Decision::Keep(accepted) => {
+                    self.report.kept.push(plain(&shown));
+                    Leaf::Keep(accepted)
+                }
+                _ => continue,
+            };
+            leaves.insert(path, leaf);
+        }
+        if let Some((range, value)) = &column.default
+            && !value.bytes().is_empty()
+        {
+            let masked = json::mask_paths(value.bytes(), &mut leaves, &mut BTreeSet::new())?;
+            edits.push((
+                range.clone(),
+                written(&Value::Text(masked), table.backslash),
+            ));
+        }
+        Ok(Action::Paths(leaves))
+    }
+
+    /// Looks at the default and the list of a column whose definition stays.
+    fn look_at_definition(&mut self, name: &ColumnName, column: &Column, accepted: &[Finding]) {
+        let mut evidence = Evidence::default();
+        if let Some((_, value)) = &column.default {
+            evidence.add(value, &column.shape);
+        }
+        if let Shape::Enum(members) | Shape::Set(members) = &column.shape {
+            for member in members {
+                evidence.add_text(member);
+            }
+        }
+        self.report.look_at(&name.to_string(), &evidence, accepted);
+    }
+
+    fn masked(
+        &mut self,
+        mask: Mask,
+        root: &ColumnName,
+        table: &Table,
+        column: &Column,
+        has_rows: bool,
+        edits: &mut Edits,
+    ) -> Outcome<Action> {
+        let is_unique = table.has_unique(&column.name);
+        let is_followed = self.plan.followed.contains(root);
+        let scope = self.key.scope(&scope_name(mask, &root.to_string()));
+        let mut masker = Masker::new(
+            mask,
+            column.shape.clone(),
+            scope,
+            column.comparison,
+            is_unique || is_followed,
+        );
+        if has_rows {
+            check_mask(mask, table, column, is_unique, is_followed)?;
+            if let Some(problem) = masker.too_short() {
+                return Err(problem.to_owned());
+            }
+        }
+        if let Some((range, value)) = &column.default {
+            let invented = masker
+                .apply_default(value)
+                .map_err(|problem| format!("has a default that {problem}"))?;
+            if invented != *value {
+                edits.push((range.clone(), written(&invented, table.backslash)));
+            }
+        }
+        if let (Some(range), Shape::Enum(members) | Shape::Set(members)) =
+            (&column.members, &column.shape)
+        {
+            if mask == Mask::Text {
+                let names: Vec<String> = (0..members.len())
+                    .map(|place| format!("'{}'", renamed_member(place)))
+                    .collect();
+                edits.push((range.clone(), names.join(",").into_bytes()));
+            } else {
+                let name = table.name.column(&column.name).folded();
+                self.report
+                    .kept
+                    .push(format!("the list of {}", plain(&name.to_string())));
+                self.look_at_definition(&name, column, &[]);
+            }
+        }
+        Ok(Action::Mask(Box::new(masker)))
+    }
+
+    /// Checks that a reference holds after both sides are masked.
+    fn check_references(&self, table: &Table, problems: &mut Vec<String>) {
+        for reference in &table.references {
+            let Some(target_plan) = self.plan.tables.get(&reference.table) else {
+                continue;
+            };
+            for (column, target) in reference.columns.iter().zip(&reference.targets) {
+                let child = table.name.column(column).folded();
+                let parent = reference.table.column(target).folded();
+                let Ok(own) = self.plan.root(&child) else {
+                    continue;
+                };
+                let is_kept =
+                    |plan: &ColumnPlan| matches!(plan, ColumnPlan::Whole(Decision::Keep(_)));
+                let is_null = *own.1 == ColumnPlan::Whole(Decision::Mask(Mask::Null));
+                let holds = self
+                    .plan
+                    .root(&parent)
+                    .is_ok_and(|other| own.0 == other.0 || (is_kept(own.1) && is_kept(other.1)));
+                if is_null || (holds && target_plan.has_rows()) {
+                    continue;
+                }
+                let (child, parent) = (plain(&child.to_string()), plain(&parent.to_string()));
+                problems.push(if target_plan.has_rows() {
+                    format!("{child} refers to {parent}: write \"follow {parent}\"")
+                } else {
+                    format!("{child} refers to {parent}, whose rows are left out: write \"null\"")
+                });
+            }
+        }
+    }
+}
+
+/// Says why a mask does not fit a column.
+pub(crate) fn check_mask(
+    mask: Mask,
+    table: &Table,
+    column: &Column,
+    is_unique: bool,
+    is_followed: bool,
+) -> Outcome<()> {
+    let word = mask.word();
+    if let Some(instead) = mask.misfit(&column.shape) {
+        return Err(format!("cannot be {word}: its type takes {instead}"));
+    }
+    if mask == Mask::Null && !column.is_nullable {
+        return Err("cannot be null: it is defined as NOT NULL".to_owned());
+    }
+    if is_followed && mask == Mask::Random {
+        return Err(format!("cannot be {word}: another column follows it"));
+    }
+    if !is_unique {
+        return Ok(());
+    }
+    if !mask.is_distinct() {
+        return Err(format!(
+            "cannot be {word}: it is part of a unique key, and two rows could get the same value"
+        ));
+    }
+    let lengths = table
+        .keys
+        .iter()
+        .filter(|key| key.is_unique)
+        .flat_map(|key| &key.columns)
+        .filter(|(name, _)| name.eq_ignore_ascii_case(&column.name))
+        .filter_map(|(_, length)| *length);
+    if mask != Mask::Null && lengths.min().is_some_and(|length| length < SHORTEST_PREFIX) {
+        return Err(format!(
+            "cannot be {word}: only its first characters are in a unique key"
+        ));
+    }
+    Ok(())
+}
+
+/// Names the randomness of a column. Columns with the same name turn equal
+/// values into equal ones.
+fn scope_name(mask: Mask, column: &str) -> String {
+    if mask.is_shared() {
+        mask.word().to_owned()
+    } else {
+        format!("{} {column}", mask.word())
+    }
+}
+
+fn written(value: &Value, backslash: bool) -> Vec<u8> {
+    let mut out = vec![];
+    value.write(backslash, &mut out);
+    out
+}

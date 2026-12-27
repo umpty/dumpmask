@@ -1,0 +1,553 @@
+//! Reads a dump and proposes a plan. It decides only where the decision is
+//! safe: a mask, or a counter that the server made up.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::io::Read;
+
+use crate::apply::{Nothing, describe};
+use crate::decision::{Mask, fitting};
+use crate::error::{Error, Result};
+use crate::facts::{Facts, Kind};
+use crate::mask::Masker;
+use crate::name::{ColumnName, TableName, plain};
+use crate::plan::{ROWS, VERSION, toml_key, toml_text};
+use crate::prepare::check_mask;
+use crate::script::{Item, Meaning, Raw, Rows, Script, Server};
+use crate::secret::Key;
+use crate::shape::Shape;
+use crate::table::{Column, Table};
+
+const DECIDE: &str = "DECIDE";
+/// Databases with the accounts and settings of the server itself.
+const SYSTEM_DATABASES: &[&str] = &["mysql", "sys"];
+
+/// What to do where a person should decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Undecided {
+    Ask,
+    Mask,
+}
+
+#[derive(Debug)]
+pub(crate) struct Survey {
+    pub(crate) toml: String,
+    pub(crate) columns: usize,
+    pub(crate) undecided: usize,
+    /// Columns that are named like a reference to a table nobody can tell.
+    pub(crate) loose: Vec<String>,
+}
+
+struct Seen {
+    table: Table,
+    facts: Vec<Facts>,
+}
+
+struct Line {
+    kind: String,
+    is_loose: bool,
+    key: String,
+    decision: String,
+    reason: String,
+    /// The decisions for the paths inside JSON, instead of one for the column.
+    paths: Vec<(String, String, String)>,
+}
+
+/// Reads a dump and writes the plan for it.
+pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
+    let mut script = Script::new(input);
+    let mut tables: Vec<Seen> = vec![];
+    let mut places: HashMap<TableName, usize> = HashMap::new();
+    let mut code: Vec<(String, &str, String)> = vec![];
+    let mut server: BTreeMap<Server, usize> = BTreeMap::new();
+    let mut undefined: BTreeSet<TableName> = BTreeSet::new();
+    while let Some(item) = script.next()? {
+        match item {
+            Item::Statement(statement, Meaning::Table(table)) => {
+                let is_system = is_system(table.name.database.as_deref());
+                for part in table.code.iter().filter(|_| !is_system) {
+                    let (decision, reason) = match (part.is_check, part.can_drop) {
+                        (true, _) => ("drop", "invented values may not pass it"),
+                        _ if part.is_harmless => continue,
+                        (_, true) if part.title.starts_with("partitions ") => {
+                            ("drop", "invented values may not fit in it")
+                        }
+                        (_, true) => (DECIDE, "holds text: keep or drop"),
+                        (_, false) => (DECIDE, "holds text: keep is the only choice"),
+                    };
+                    code.push((part.title.clone(), decision, reason.to_owned()));
+                }
+                let facts = table.columns.iter().map(|_| Facts::default()).collect();
+                if places.insert(table.name.clone(), tables.len()).is_some() {
+                    return Err(statement.error("a table is defined a second time"));
+                }
+                tables.push(Seen {
+                    table: *table,
+                    facts,
+                });
+            }
+            Item::Statement(_, Meaning::Code(routine)) => {
+                let (decision, reason) = if is_system(routine.database.as_deref()) {
+                    ("drop", "the server itself")
+                } else if routine.is_harmless {
+                    ("keep", "holds no text")
+                } else {
+                    (DECIDE, "holds text or comments: keep or drop")
+                };
+                code.push((routine.title, decision, reason.to_owned()));
+            }
+            Item::Statement(_, Meaning::Server(kind)) => *server.entry(kind).or_default() += 1,
+            Item::Statement(..) | Item::Plain(_) | Item::Comment(_) => {}
+            Item::Insert(statement, insert) => {
+                let Some(seen) = places
+                    .get(&insert.table)
+                    .and_then(|place| tables.get_mut(*place))
+                else {
+                    undefined.insert(insert.table);
+                    script.rows(&mut Nothing)?;
+                    continue;
+                };
+                let places = match &insert.columns {
+                    None => (0..seen.table.columns.len()).collect(),
+                    Some(names) => names
+                        .iter()
+                        .map(|name| seen.table.column(name))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| {
+                            statement.error("these rows name a column that the table does not have")
+                        })?,
+                };
+                script.rows(&mut Counter { seen, places })?;
+            }
+        }
+    }
+    if tables.is_empty() {
+        return Err(Error::Refused(
+            "the dump defines no table: make it without --no-create-info".to_owned(),
+        ));
+    }
+    let survey = Proposal {
+        roots: roots(&tables),
+        tables: &tables,
+        undecided,
+    };
+    let mut survey = survey.write(&code, &server);
+    for name in undefined {
+        _ = writeln!(
+            survey.toml,
+            "\n[tables.{}]\n{} = \"drop\" # the dump has rows and no definition",
+            toml_key(&name.to_string()),
+            toml_text(ROWS)
+        );
+    }
+    Ok(survey)
+}
+
+fn is_system(database: Option<&str>) -> bool {
+    database.is_some_and(|database| SYSTEM_DATABASES.contains(&database))
+}
+
+struct Counter<'a> {
+    seen: &'a mut Seen,
+    places: Vec<usize>,
+}
+
+impl Rows for Counter<'_> {
+    fn plain(&mut self, _: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn value(&mut self, place: usize, raw: &Raw, line: u64) -> Result<()> {
+        let Some(place) = self.places.get(place) else {
+            return Err(Error::dump(line, "a row has more values than columns"));
+        };
+        let column = &self.seen.table.columns[*place];
+        let value = raw.value().ok_or_else(|| {
+            let name = self.seen.table.name.column(&column.name).to_string();
+            Error::dump(line, format!("a value of {} is not known", plain(&name)))
+        })?;
+        self.seen.facts[*place].add(&value, &column.shape);
+        Ok(())
+    }
+
+    fn end_of_row(&mut self, values: usize, line: u64) -> Result<()> {
+        if values == self.places.len() {
+            Ok(())
+        } else {
+            Err(Error::dump(line, "a row has fewer values than columns"))
+        }
+    }
+}
+
+/// For every column in a reference: the one column that its group follows.
+fn roots(tables: &[Seen]) -> HashMap<ColumnName, ColumnName> {
+    let mut parents: HashMap<ColumnName, ColumnName> = HashMap::new();
+    let find = |parents: &HashMap<ColumnName, ColumnName>, name: &ColumnName| {
+        let mut at = name.clone();
+        while let Some(next) = parents.get(&at) {
+            at = next.clone();
+        }
+        at
+    };
+    for seen in tables {
+        for reference in &seen.table.references {
+            if !tables
+                .iter()
+                .any(|other| other.table.name == reference.table)
+            {
+                continue;
+            }
+            for (column, target) in reference.columns.iter().zip(&reference.targets) {
+                let child = find(&parents, &seen.table.name.column(column).folded());
+                let parent = find(&parents, &reference.table.column(target).folded());
+                if child != parent {
+                    parents.insert(child, parent);
+                }
+            }
+        }
+    }
+    parents
+        .keys()
+        .map(|name| (name.clone(), find(&parents, name)))
+        .collect()
+}
+
+struct Proposal<'a> {
+    tables: &'a [Seen],
+    roots: HashMap<ColumnName, ColumnName>,
+    undecided: Undecided,
+}
+
+impl Proposal<'_> {
+    fn write(&self, code: &[(String, &str, String)], server: &BTreeMap<Server, usize>) -> Survey {
+        let mut survey = Survey {
+            toml: String::new(),
+            columns: 0,
+            undecided: 0,
+            loose: vec![],
+        };
+        let out = &mut survey.toml;
+        _ = writeln!(
+            out,
+            "version = {VERSION}\n\n[settings]\ncomments = \"drop\"\ndefiners = \"drop\""
+        );
+        let about: Vec<&str> = server.keys().map(|kind| describe(*kind)).collect();
+        let about = if about.is_empty() {
+            String::new()
+        } else {
+            format!(" # {}", about.join(", "))
+        };
+        _ = writeln!(out, "server = \"drop\"{about}");
+        if !code.is_empty() {
+            _ = writeln!(out, "\n[code]");
+        }
+        for (title, decision, reason) in code {
+            let is_open = *decision == DECIDE;
+            let decision = if is_open
+                && self.undecided == Undecided::Mask
+                && !title.starts_with("computed ")
+            {
+                "drop"
+            } else {
+                survey.undecided += usize::from(is_open);
+                decision
+            };
+            _ = writeln!(out, "{} = \"{decision}\" # {reason}", toml_text(title));
+        }
+        for seen in self.tables {
+            let name = &seen.table.name;
+            let key = toml_key(&name.to_string());
+            _ = writeln!(out, "\n[tables.{key}]");
+            if is_system(name.database.as_deref()) {
+                _ = writeln!(out, "{} = \"drop\" # the server itself", toml_text(ROWS));
+                continue;
+            }
+            let lines: Vec<Line> = (0..seen.table.columns.len())
+                .map(|place| self.column(seen, place))
+                .collect();
+            survey.columns += lines.len();
+            for (line, column) in lines.iter().zip(&seen.table.columns) {
+                if line.is_loose {
+                    let name = name.column(&column.name).to_string();
+                    survey.loose.push(plain(&name));
+                }
+            }
+            for line in lines.iter().filter(|line| line.paths.is_empty()) {
+                survey.undecided += usize::from(line.decision == DECIDE);
+                _ = writeln!(
+                    out,
+                    "{} = {} # {}, {}",
+                    line.key,
+                    toml_text(&line.decision),
+                    line.kind,
+                    line.reason
+                );
+            }
+            for line in lines.iter().filter(|line| !line.paths.is_empty()) {
+                _ = writeln!(
+                    out,
+                    "\n[tables.{key}.{}] # {}, {}",
+                    line.key, line.kind, line.reason
+                );
+                for (path, decision, reason) in &line.paths {
+                    survey.undecided += usize::from(decision == DECIDE);
+                    _ = writeln!(out, "{} = \"{decision}\" # {reason}", toml_text(path));
+                }
+            }
+        }
+        survey
+    }
+
+    fn column(&self, seen: &Seen, place: usize) -> Line {
+        let column = &seen.table.columns[place];
+        let facts = &seen.facts[place];
+        let mut line = Line {
+            kind: plain(&column.kind),
+            is_loose: false,
+            key: toml_key(&column.name),
+            decision: DECIDE.to_owned(),
+            reason: String::new(),
+            paths: vec![],
+        };
+        let name = seen.table.name.column(&column.name).folded();
+        if column.is_computed {
+            "computed".clone_into(&mut line.decision);
+            "filled in by the server".clone_into(&mut line.reason);
+            return line;
+        }
+        if let Some(root) = self.roots.get(&name) {
+            line.decision = format!("follow {root}");
+            "foreign key".clone_into(&mut line.reason);
+            return line;
+        }
+        if column.is_counter {
+            "keep".clone_into(&mut line.decision);
+            "a counter of the server".clone_into(&mut line.reason);
+            return line;
+        }
+        let found = facts.kind();
+        line.reason = match found {
+            _ if facts.filled == 0 => "no values".to_owned(),
+            Some((kind, count)) => {
+                format!(
+                    "looks like {} ({count} of {})",
+                    kind.description(),
+                    facts.filled
+                )
+            }
+            None => format!("{} values", facts.filled),
+        };
+        if facts.is_all_json() && !facts.has_wild_paths && !facts.paths.is_empty() {
+            line.paths = self.paths(facts);
+            return line;
+        }
+        if facts.has_wild_paths {
+            line.reason += ", with keys that are no names";
+        }
+        let is_followed = self.roots.values().any(|root| *root == name);
+        let fits = |mask: Mask| fits(mask, &seen.table, column, is_followed);
+        let safe = [
+            fitting(&column.shape, is_followed),
+            fitting(&column.shape, true),
+            Mask::Text,
+            Mask::Null,
+        ]
+        .into_iter()
+        .find(|mask| fits(*mask));
+        let proposal = proposed(&column.name, &column.shape, found.map(|(kind, _)| kind));
+        if let Some(mask) = proposal
+            && let Some(mask) = Some(mask).filter(|mask| fits(*mask)).or(safe)
+        {
+            mask.word().clone_into(&mut line.decision);
+            return line;
+        }
+        let hint = self.relation(seen, column, facts);
+        if let Some(target) = &hint {
+            _ = write!(line.reason, ", perhaps follow {target}");
+        } else if facts.filled > 0 && is_named_as_reference(&column.name, &column.shape) {
+            line.reason += ", if it refers to a row then follow table.column";
+            line.is_loose = true;
+        }
+        if facts.filled == 0 || self.undecided == Undecided::Mask {
+            if let Some(target) = hint {
+                line.decision = format!("follow {target}");
+            } else if let Some(mask) = safe {
+                mask.word().clone_into(&mut line.decision);
+            }
+        }
+        line
+    }
+
+    fn paths(&self, facts: &Facts) -> Vec<(String, String, String)> {
+        let propose = |(path, facts): (&String, &Facts)| {
+            let key = path.rsplit('.').next().unwrap_or(path);
+            let key = key.trim_end_matches("[*]");
+            let found = facts.kind();
+            let mask = proposed(key, &Shape::Text(u64::MAX), found.map(|(kind, _)| kind));
+            let decision = match mask {
+                Some(mask) => mask.word(),
+                None if self.undecided == Undecided::Mask || facts.filled == 0 => "text",
+                None => DECIDE,
+            };
+            let reason = found.map_or(format!("{} values", facts.filled), |(kind, count)| {
+                format!(
+                    "looks like {} ({count} of {})",
+                    kind.description(),
+                    facts.filled
+                )
+            });
+            (path.clone(), decision.to_owned(), reason)
+        };
+        facts.paths.iter().map(propose).collect()
+    }
+
+    /// A column that this one seems to refer to: by its name, and because all
+    /// numbers in it can be found there.
+    fn relation(&self, seen: &Seen, column: &Column, facts: &Facts) -> Option<ColumnName> {
+        let Shape::Integer { .. } = column.shape else {
+            return None;
+        };
+        let name = column.name.to_lowercase();
+        let stem = name
+            .strip_suffix("_id")
+            .or_else(|| name.strip_suffix("id"))
+            .or_else(|| name.strip_prefix("id_"))
+            .filter(|stem| !stem.is_empty())?;
+        let (least, most) = facts.span?;
+        self.tables.iter().find_map(|other| {
+            let table = other.table.name.table.to_lowercase();
+            let is_named = [
+                stem.to_owned(),
+                format!("{stem}s"),
+                format!("{stem}es"),
+                format!("{}ies", stem.trim_end_matches('y')),
+            ]
+            .iter()
+            .any(|plural| {
+                table
+                    .strip_suffix(plural.as_str())
+                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+            });
+            let place = other
+                .table
+                .columns
+                .iter()
+                .position(|column| column.is_counter)?;
+            let target = other.table.name.column(&other.table.columns[place].name);
+            let is_within = other.facts[place]
+                .span
+                .is_some_and(|(_, highest)| least >= 0 && most <= highest);
+            let is_itself = other.table.name == seen.table.name
+                && other.table.columns[place].name == column.name;
+            let is_same_database = other.table.name.database == seen.table.name.database;
+            (is_named && is_within && is_same_database && !is_itself).then_some(target)
+        })
+    }
+}
+
+fn fits(mask: Mask, table: &Table, column: &Column, is_followed: bool) -> bool {
+    let is_unique = table.has_unique(&column.name);
+    let masker = Masker::new(
+        mask,
+        column.shape.clone(),
+        Key::derived_from(b"only the length counts").scope(""),
+        column.comparison,
+        is_unique || is_followed,
+    );
+    check_mask(mask, table, column, is_unique, is_followed).is_ok() && masker.too_short().is_none()
+}
+
+/// The mask that the values or the name of a column ask for.
+fn proposed(name: &str, shape: &Shape, kind: Option<Kind>) -> Option<Mask> {
+    let is_text = matches!(shape, Shape::Text(_) | Shape::Binary(_));
+    match kind {
+        Some(Kind::Email) if is_text => return Some(Mask::Email),
+        Some(Kind::Account) if is_text => return Some(Mask::Iban),
+        Some(Kind::Address) if is_text => return Some(Mask::Ip),
+        Some(Kind::NationalNumber | Kind::Card) if is_text => return Some(Mask::Code),
+        Some(Kind::NationalNumber | Kind::Card) if matches!(shape, Shape::Integer { .. }) => {
+            return Some(Mask::Number);
+        }
+        Some(Kind::Json | Kind::Php) => return None,
+        _ => {}
+    }
+    let words = words_of(name);
+    let has = |wanted: &[&str]| words.iter().any(|word| wanted.contains(&word.as_str()));
+    if matches!(shape, Shape::Date | Shape::DateTime) && has(&["birth", "born", "dob", "geboren"]) {
+        return Some(Mask::Date);
+    }
+    if !is_text {
+        return None;
+    }
+    if has(&[
+        "password",
+        "passwd",
+        "pass",
+        "wachtwoord",
+        "secret",
+        "token",
+        "hash",
+        "salt",
+        "apikey",
+    ]) {
+        return Some(Mask::Code);
+    }
+    if has(&["email", "mail"]) {
+        return Some(Mask::Email);
+    }
+    if has(&[
+        "phone",
+        "mobile",
+        "telephone",
+        "fax",
+        "telefoon",
+        "mobiel",
+        "tel",
+    ]) {
+        return Some(Mask::Phone);
+    }
+    if has(&["firstname", "forename", "voornaam"]) || (has(&["first", "given"]) && has(&["name"])) {
+        return Some(Mask::FirstName);
+    }
+    if has(&["lastname", "surname", "achternaam"]) || (has(&["last", "family"]) && has(&["name"])) {
+        return Some(Mask::LastName);
+    }
+    if has(&["fullname", "naam"]) || (has(&["full", "contact", "customer"]) && has(&["name"])) {
+        return Some(Mask::Name);
+    }
+    if kind == Some(Kind::Phone) {
+        return Some(Mask::Phone);
+    }
+    if kind == Some(Kind::Sentence) {
+        return Some(Mask::Text);
+    }
+    let is_address = has(&[
+        "street", "address", "city", "town", "straat", "adres", "plaats", "company",
+    ]);
+    is_address.then_some(Mask::Text)
+}
+
+fn is_named_as_reference(name: &str, shape: &Shape) -> bool {
+    let is_number = matches!(shape, Shape::Integer { is_flag: false, .. });
+    let words = words_of(name);
+    is_number && words.len() > 1 && words.iter().any(|word| word == "id")
+}
+
+/// The words in a name such as `billing_firstName`.
+fn words_of(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut was_lower = false;
+    for character in name.chars() {
+        let starts = character.is_uppercase() && was_lower;
+        if starts || !character.is_alphabetic() {
+            words.push(String::new());
+        }
+        if character.is_alphabetic()
+            && let Some(word) = words.last_mut()
+        {
+            word.extend(character.to_lowercase());
+        }
+        was_lower = character.is_lowercase();
+    }
+    words
+}

@@ -1,0 +1,785 @@
+//! Reads a dump statement by statement and knows what each of them is for.
+//! What it does not know stops the run.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::ops::Range;
+
+use crate::error::{Error, Result};
+use crate::lexer::{Kind, Lexer, Quoting, Token, unquote};
+use crate::name::TableName;
+use crate::statement::{Cursor, Statement, introduced, number};
+use crate::table::{Table, is_harmless};
+use crate::value::Value;
+
+/// More than a definition or a routine ever needs.
+const LARGEST_STATEMENT: usize = 64 << 20;
+const LONGEST_SETTING: usize = 512;
+/// In these a byte of a letter can look like a backslash.
+const AMBIGUOUS_CHARSETS: &[&str] = &["big5", "gbk", "sjis", "cp932", "gb18030"];
+const HEADS: &[&[u8]] = &[b"-- MySQL dump ", b"-- MariaDB dump "];
+const TAIL: &[u8] = b"-- Dump completed";
+
+/// Statements that hold names and settings only.
+const PLAIN: &[&str] = &[
+    "drop database",
+    "drop schema",
+    "drop sequence",
+    "unlock tables",
+    "commit",
+    "start transaction",
+    "begin",
+    "flush",
+    "alter database",
+    "analyze",
+    "do setval",
+    "select setval",
+];
+const CODE: &[&str] = &[
+    "view",
+    "trigger",
+    "procedure",
+    "function",
+    "event",
+    "package body",
+    "package",
+];
+/// Statements about the server.
+const SERVER: &[(&str, Server)] = &[
+    ("change master", Server::Replication),
+    ("change replication", Server::Replication),
+    ("start slave", Server::Replication),
+    ("start replica", Server::Replication),
+    ("stop slave", Server::Replication),
+    ("stop replica", Server::Replication),
+    ("stop all slaves", Server::Replication),
+    ("start all slaves", Server::Replication),
+    ("reset", Server::Replication),
+    ("select coalesce", Server::Accounts),
+    ("execute immediate", Server::Accounts),
+    ("grant", Server::Accounts),
+    ("revoke", Server::Accounts),
+    ("alter user", Server::Accounts),
+    ("drop user", Server::Accounts),
+    ("drop role", Server::Accounts),
+    ("install", Server::Accounts),
+];
+
+pub(crate) enum Item {
+    /// Space between statements, or a line for the client.
+    Plain(Vec<u8>),
+    Comment(Vec<u8>),
+    Statement(Statement, Meaning),
+    /// The start of an `INSERT`, up to its first row.
+    Insert(Statement, Insert),
+}
+
+pub(crate) enum About {
+    Table(TableName),
+    Code(String),
+}
+
+pub(crate) struct Insert {
+    pub(crate) table: TableName,
+    pub(crate) columns: Option<Vec<String>>,
+}
+
+pub(crate) enum Meaning {
+    /// It holds names and settings only.
+    Structure {
+        comments: Vec<Range<usize>>,
+        /// What it is about, as a plan calls it. After `DROP TABLE` that can
+        /// also be a view.
+        about: Vec<About>,
+    },
+    Table(Box<Table>),
+    /// A stand-in for a view, which holds the names of its columns only.
+    Placeholder(TableName),
+    /// A view, trigger, routine or event.
+    Code(Routine),
+    /// Something about the server and not about its data.
+    Server(Server),
+}
+
+pub(crate) struct Routine {
+    pub(crate) title: String,
+    pub(crate) database: Option<String>,
+    pub(crate) definer: Option<Range<usize>>,
+    pub(crate) is_harmless: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum Server {
+    Replication,
+    Accounts,
+    /// Statistics that hold real values.
+    Histograms,
+}
+
+/// One value in the bytes of the dump.
+pub(crate) struct Raw<'a> {
+    pub(crate) bytes: &'a [u8],
+    word: &'a [u8],
+    token: &'a [u8],
+    kind: Kind,
+    backslash: bool,
+}
+
+/// Receives the rows of an `INSERT`.
+pub(crate) trait Rows {
+    /// Everything between the values.
+    fn plain(&mut self, bytes: &[u8]) -> Result<()>;
+    fn value(&mut self, place: usize, raw: &Raw, line: u64) -> Result<()>;
+    fn end_of_row(&mut self, values: usize, line: u64) -> Result<()>;
+}
+
+impl Raw<'_> {
+    pub(crate) fn value(&self) -> Option<Value> {
+        match self.kind {
+            Kind::Text if self.word.is_empty() => {
+                Some(Value::Text(unquote(self.token, self.backslash)))
+            }
+            Kind::Text => introduced(self.word, unquote(self.token, self.backslash)),
+            Kind::Number => match number(self.token)? {
+                Value::Number(_) => Some(Value::Number(self.bytes.to_vec())),
+                value if self.word.is_empty() => Some(value),
+                _ => None,
+            },
+            _ if self.token.eq_ignore_ascii_case(b"null") => Some(Value::Null),
+            _ if self.token.eq_ignore_ascii_case(b"default") => Some(Value::Default),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct Script<R> {
+    lexer: Lexer<R>,
+    pub(crate) database: Option<String>,
+    modes: HashMap<Vec<u8>, Quoting>,
+    has_head: bool,
+    has_tail: bool,
+    scratch: Vec<u8>,
+}
+
+impl<R: Read> Script<R> {
+    pub(crate) fn new(input: R) -> Self {
+        Self {
+            lexer: Lexer::new(input),
+            database: None,
+            modes: HashMap::new(),
+            has_head: false,
+            has_tail: false,
+            scratch: vec![],
+        }
+    }
+
+    pub(crate) fn next(&mut self) -> Result<Option<Item>> {
+        let Some(kind) = self.lexer.next()? else {
+            if self.has_head && !self.has_tail {
+                return Err(self
+                    .lexer
+                    .error("the dump ends early: its last line \"Dump completed\" is missing"));
+            }
+            return Ok(None);
+        };
+        let bytes = self.lexer.token();
+        match kind {
+            Kind::Space => Ok(Some(Item::Plain(bytes.to_vec()))),
+            Kind::Sandbox if self.lexer.line() == 1 => Ok(Some(Item::Plain(bytes.to_vec()))),
+            Kind::Comment => {
+                self.has_head |= HEADS.iter().any(|head| bytes.starts_with(head));
+                // A second dump in the same file ends with a line of its own.
+                self.has_tail = bytes.starts_with(TAIL)
+                    || (self.has_tail && !HEADS.iter().any(|head| bytes.starts_with(head)));
+                Ok(Some(Item::Comment(bytes.to_vec())))
+            }
+            Kind::Word if bytes.eq_ignore_ascii_case(b"delimiter") => {
+                self.lexer.delimiter_line()?;
+                Ok(Some(Item::Plain(self.lexer.token().to_vec())))
+            }
+            Kind::Word | Kind::Open => self.statement(kind).map(Some),
+            _ => Err(self.lexer.error("a statement should start here")),
+        }
+    }
+
+    fn statement(&mut self, first: Kind) -> Result<Item> {
+        let mut statement = Statement {
+            raw: vec![],
+            tokens: vec![],
+            line: self.lexer.line(),
+            quoting: self.lexer.quoting,
+        };
+        let word = self.lexer.token();
+        let is_insert = first == Kind::Word
+            && [&b"insert"[..], b"replace"]
+                .iter()
+                .any(|verb| word.eq_ignore_ascii_case(verb));
+        let mut kind = first;
+        loop {
+            let start = statement.raw.len();
+            let bytes = self.lexer.token();
+            statement.raw.extend_from_slice(bytes);
+            if statement.raw.len() > LARGEST_STATEMENT {
+                return Err(statement.error("this statement is too long"));
+            }
+            statement.tokens.push(Token {
+                kind,
+                range: start..statement.raw.len(),
+            });
+            let is_values = kind == Kind::Word
+                && (bytes.eq_ignore_ascii_case(b"values") || bytes.eq_ignore_ascii_case(b"value"));
+            if is_insert && is_values {
+                let insert = self.insert(&statement)?;
+                return Ok(Item::Insert(statement, insert));
+            }
+            if kind == Kind::End {
+                break;
+            }
+            kind = self
+                .lexer
+                .next()?
+                .ok_or_else(|| statement.error("the dump ends inside this statement"))?;
+        }
+        if is_insert {
+            return Err(statement.error("this INSERT has no VALUES"));
+        }
+        let meaning = self.meaning(&statement)?;
+        Ok(Item::Statement(statement, meaning))
+    }
+
+    fn insert(&self, statement: &Statement) -> Result<Insert> {
+        let mut cursor = statement.cursor();
+        cursor.at += 1;
+        _ = cursor.take("delayed") || cursor.take("low_priority");
+        cursor.take("ignore");
+        if !cursor.take("into") {
+            return Err(cursor.unexpected());
+        }
+        let table = cursor.table_name(self.database.as_deref())?;
+        let mut columns = None;
+        if cursor.take_symbol(b'(') {
+            let mut names = vec![];
+            while !cursor.take_symbol(b')') {
+                names.push(cursor.name()?);
+                cursor.take_symbol(b',');
+            }
+            columns = Some(names);
+        }
+        if cursor.take("values") || cursor.take("value") {
+            return Ok(Insert { table, columns });
+        }
+        Err(cursor.unexpected())
+    }
+
+    /// Reads the rows after an [`Item::Insert`], up to the end of the statement.
+    pub(crate) fn rows(&mut self, rows: &mut impl Rows) -> Result<()> {
+        let mut wants_row = true;
+        loop {
+            let kind = self.token()?;
+            match kind {
+                Kind::Space => {}
+                Kind::Symbol(b'(') if wants_row => {
+                    rows.plain(b"(")?;
+                    self.row(rows)?;
+                    wants_row = false;
+                    continue;
+                }
+                Kind::Symbol(b',') if !wants_row => wants_row = true,
+                Kind::End if !wants_row => return rows.plain(self.lexer.token()),
+                _ => return Err(self.lexer.error("this INSERT holds more than rows")),
+            }
+            rows.plain(self.lexer.token())?;
+        }
+    }
+
+    fn token(&mut self) -> Result<Kind> {
+        let line = self.lexer.line();
+        self.lexer
+            .next()?
+            .ok_or_else(|| Error::dump(line, "the dump ends inside this INSERT"))
+    }
+
+    fn row(&mut self, rows: &mut impl Rows) -> Result<()> {
+        let mut place = 0;
+        let mut kind = self.token()?;
+        loop {
+            if kind == Kind::Space {
+                rows.plain(self.lexer.token())?;
+                kind = self.token()?;
+                continue;
+            }
+            if kind == Kind::Symbol(b')') && place == 0 {
+                rows.plain(b")")?;
+                return rows.end_of_row(0, self.lexer.line());
+            }
+            kind = self.value(kind, place, rows)?;
+            place += 1;
+            while kind == Kind::Space {
+                rows.plain(self.lexer.token())?;
+                kind = self.token()?;
+            }
+            match kind {
+                Kind::Symbol(b',') => rows.plain(b",")?,
+                Kind::Symbol(b')') => {
+                    rows.plain(b")")?;
+                    return rows.end_of_row(place, self.lexer.line());
+                }
+                _ => return Err(self.lexer.error("a row holds something that is no value")),
+            }
+            kind = self.token()?;
+        }
+    }
+
+    /// Reads one value and returns the token after it.
+    fn value(&mut self, first: Kind, place: usize, rows: &mut impl Rows) -> Result<Kind> {
+        let backslash = self.lexer.quoting.backslash;
+        let line = self.lexer.line();
+        if matches!(first, Kind::Text | Kind::Number) {
+            let token = self.lexer.token();
+            let raw = Raw {
+                bytes: token,
+                word: b"",
+                token,
+                kind: first,
+                backslash,
+            };
+            rows.value(place, &raw, line)?;
+            return self.token();
+        }
+        if !matches!(first, Kind::Word | Kind::Symbol(b'-')) {
+            return Err(self.lexer.error("a row holds something that is no value"));
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        scratch.extend_from_slice(self.lexer.token());
+        let word = scratch.len();
+        let mut kind = self.token()?;
+        while kind == Kind::Space && first == Kind::Word {
+            scratch.extend_from_slice(self.lexer.token());
+            kind = self.token()?;
+        }
+        let is_joined = match first {
+            Kind::Word => kind == Kind::Text,
+            _ => kind == Kind::Number,
+        };
+        let start = scratch.len();
+        if is_joined {
+            scratch.extend_from_slice(self.lexer.token());
+        }
+        let raw = if is_joined {
+            Raw {
+                bytes: &scratch,
+                word: &scratch[..word],
+                token: &scratch[start..],
+                kind,
+                backslash,
+            }
+        } else {
+            Raw {
+                bytes: &scratch,
+                word: b"",
+                token: &scratch[..word],
+                kind: first,
+                backslash,
+            }
+        };
+        rows.value(place, &raw, line)?;
+        self.scratch = scratch;
+        if is_joined { self.token() } else { Ok(kind) }
+    }
+
+    fn meaning(&mut self, statement: &Statement) -> Result<Meaning> {
+        let mut cursor = statement.cursor();
+        if cursor.is("set") {
+            return self.set(statement);
+        }
+        if cursor.take("use") {
+            self.database = Some(cursor.name()?);
+            return structure(statement, &cursor);
+        }
+        if cursor.is("create") {
+            return self.create(statement);
+        }
+        for (words, server) in SERVER {
+            if cursor.take(words) {
+                return Ok(Meaning::Server(*server));
+            }
+        }
+        if cursor.clone().take("analyze table") && has_text(statement) {
+            return Ok(Meaning::Server(Server::Histograms));
+        }
+        for start in ["drop table", "lock tables", "alter table"] {
+            if cursor.take(start) {
+                return about_table(cursor, self.database.as_deref());
+            }
+        }
+        if cursor.clone().take("drop") {
+            let mut cursor = cursor.clone();
+            cursor.at += 1;
+            for kind in CODE {
+                if cursor.take(kind) {
+                    cursor.take("if exists");
+                    let name = cursor.table_name(self.database.as_deref())?;
+                    if !cursor.is_done() {
+                        return Err(cursor.unexpected());
+                    }
+                    return Ok(Meaning::Structure {
+                        comments: vec![],
+                        about: vec![About::Code(format!("{kind} {name}"))],
+                    });
+                }
+            }
+        }
+        if PLAIN.iter().any(|words| cursor.take(words)) {
+            return structure(statement, &cursor);
+        }
+        Err(cursor.unexpected())
+    }
+
+    fn create(&mut self, statement: &Statement) -> Result<Meaning> {
+        let database = self.database.clone();
+        let database = database.as_deref();
+        let mut cursor = statement.cursor();
+        cursor.at += 1;
+        if cursor.take("database") || cursor.take("schema") {
+            return structure(statement, &cursor);
+        }
+        cursor.take("or replace");
+        for (words, server) in [
+            ("user", Server::Accounts),
+            ("role", Server::Accounts),
+            ("server", Server::Accounts),
+        ] {
+            if cursor.take(words) {
+                return Ok(Meaning::Server(server));
+            }
+        }
+        if cursor.take("sequence") {
+            return structure(statement, &cursor);
+        }
+        if cursor.is("table") || cursor.is("temporary") {
+            let is_stand_in =
+                statement.tokens[0].kind == Kind::Open && statement.raw.starts_with(b"/*!50001");
+            let table = Table::read(statement, database)?;
+            if is_stand_in {
+                return Ok(Meaning::Placeholder(table.name));
+            }
+            return Ok(Meaning::Table(Box::new(table)));
+        }
+        let mut definer = None;
+        while !cursor.is_done() {
+            // A view also says SQL SECURITY DEFINER.
+            let is_followed = cursor
+                .tokens
+                .get(cursor.at + 1)
+                .is_some_and(|token| token.kind == Kind::Symbol(b'='));
+            if cursor.is("definer") && is_followed {
+                definer = Some(read_definer(&mut cursor)?);
+                continue;
+            }
+            for kind in CODE {
+                if !cursor.take(kind) {
+                    continue;
+                }
+                cursor.take("if not exists");
+                let name = cursor.table_name(database)?;
+                if *kind == "view" && is_placeholder(cursor.clone()) {
+                    return Ok(Meaning::Placeholder(name));
+                }
+                let everything = 0..statement.raw.len();
+                return Ok(Meaning::Code(Routine {
+                    title: format!("{kind} {name}"),
+                    database: name.database,
+                    definer,
+                    is_harmless: is_harmless(statement, &everything),
+                }));
+            }
+            if cursor.kind() == Some(Kind::Text) {
+                break;
+            }
+            cursor.at += 1;
+        }
+        Err(cursor.unexpected())
+    }
+
+    /// Follows how the dump changes the way in which quotes are read.
+    fn set(&mut self, statement: &Statement) -> Result<Meaning> {
+        const NAMES: &[&str] = &[
+            "set",
+            "session",
+            "global",
+            "local",
+            "statement",
+            "names",
+            "default",
+            "on",
+            "off",
+            "null",
+            "autocommit",
+            "sql_mode",
+            "sql_notes",
+            "note_verbosity",
+            "time_zone",
+            "unique_checks",
+            "foreign_key_checks",
+            "sql_log_bin",
+            "sql_quote_show_create",
+            "character_set_client",
+            "character_set_results",
+            "collation_connection",
+            "character_set_connection",
+            "default_storage_engine",
+            "innodb_stats_auto_recalc",
+            "system_versioning_insert_history",
+            "mysqldump_temp_log_bin",
+            "utf8",
+            "binary",
+        ];
+        const REPLICATION: &[&str] = &["gtid_purged", "gtid_slave_pos", "gtid_executed"];
+        let mut cursor = statement.cursor();
+        cursor.at += 1;
+        if cursor.is("password") || cursor.is("role") || cursor.clone().take("default role") {
+            return Ok(Meaning::Server(Server::Accounts));
+        }
+        let mut before = None;
+        while let Some(kind) = cursor.kind() {
+            let word = String::from_utf8_lossy(cursor.bytes()).to_lowercase();
+            if REPLICATION.contains(&word.as_str()) {
+                return Ok(Meaning::Server(Server::Replication));
+            }
+            let is_value = before == Some(Kind::Symbol(b'=')) || before == Some(Kind::Word);
+            let is_known = match kind {
+                Kind::Word if is_value => is_charset(&word),
+                Kind::Word => {
+                    NAMES.contains(&word.as_str())
+                        || ["old_", "saved_", "save_"]
+                            .iter()
+                            .any(|start| word.starts_with(start))
+                }
+                Kind::Text => is_setting(&unquote(cursor.bytes(), statement.quoting.backslash)),
+                Kind::Number => word.len() <= 2,
+                Kind::Symbol(symbol) => matches!(symbol, b'@' | b'=' | b',' | b'.' | b'+'),
+                _ => false,
+            };
+            if AMBIGUOUS_CHARSETS.contains(&word.as_str()) {
+                return Err(statement.error(format!(
+                    "the character set {word} is not supported, make the dump with utf8mb4"
+                )));
+            }
+            if !is_known {
+                return Err(cursor.unexpected());
+            }
+            before = Some(kind);
+            cursor.at += 1;
+        }
+        self.follow_mode(statement);
+        Ok(Meaning::Structure {
+            comments: vec![],
+            about: vec![],
+        })
+    }
+
+    fn follow_mode(&mut self, statement: &Statement) {
+        let mut cursor = statement.cursor();
+        while !cursor.is_done() {
+            let name = cursor.bytes().to_ascii_lowercase();
+            cursor.at += 1;
+            if !name.ends_with(b"sql_mode") || !cursor.take_symbol(b'=') {
+                continue;
+            }
+            if name != b"sql_mode" {
+                self.modes.insert(name, self.lexer.quoting);
+            } else if cursor.kind() == Some(Kind::Text) {
+                let mode = unquote(cursor.bytes(), false).to_ascii_uppercase();
+                let has = |words: &[&str]| {
+                    mode.split(|byte| *byte == b',')
+                        .any(|part| words.iter().any(|word| part == word.as_bytes()))
+                };
+                self.lexer.quoting = Quoting {
+                    backslash: !has(&["NO_BACKSLASH_ESCAPES"]),
+                    ansi: has(&[
+                        "ANSI_QUOTES",
+                        "ANSI",
+                        "ORACLE",
+                        "MSSQL",
+                        "DB2",
+                        "MAXDB",
+                        "POSTGRESQL",
+                    ]),
+                };
+            } else {
+                while cursor.take_symbol(b'@') {}
+                let saved = self.modes.get(&cursor.bytes().to_ascii_lowercase());
+                self.lexer.quoting = saved.copied().unwrap_or_default();
+            }
+        }
+    }
+}
+
+fn is_charset(word: &str) -> bool {
+    word.len() <= 32
+        && word
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        && [
+            "utf8",
+            "latin",
+            "ascii",
+            "binary",
+            "cp",
+            "koi8",
+            "greek",
+            "hebrew",
+            "ucs",
+            "utf",
+            "macroman",
+            "macce",
+            "dec8",
+            "hp8",
+            "swe7",
+            "armscii8",
+            "geostd8",
+            "keybcs2",
+            "tis620",
+            "euc",
+            "gb",
+            "ujis",
+            "big5",
+            "sjis",
+            "eucjpms",
+            "null",
+            "default",
+            "on",
+            "off",
+            "innodb",
+            "sql_",
+            "session",
+            "names",
+            "statement",
+        ]
+        .iter()
+        .any(|start| word.starts_with(start))
+}
+
+fn is_setting(text: &[u8]) -> bool {
+    text.len() <= LONGEST_SETTING
+        && (is_time_zone(text)
+            || text
+                .iter()
+                .all(|byte| byte.is_ascii_uppercase() || matches!(byte, b'_' | b',' | b'0'..=b'9')))
+}
+
+fn is_time_zone(text: &[u8]) -> bool {
+    const LONGEST: usize = 40;
+    let is_offset = matches!(text.first(), Some(b'+' | b'-'))
+        && text[1..].iter().all(|b| b.is_ascii_digit() || *b == b':');
+    let is_place = text.len() <= LONGEST
+        && text.contains(&b'/')
+        && text
+            .iter()
+            .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'/' | b'_' | b'-'));
+    is_offset || is_place
+}
+
+fn has_text(statement: &Statement) -> bool {
+    statement
+        .tokens
+        .iter()
+        .any(|token| token.kind == Kind::Text)
+}
+
+/// Reads `DROP TABLE`, `LOCK TABLES` or `ALTER TABLE` after these words.
+fn about_table(mut cursor: Cursor, database: Option<&str>) -> Result<Meaning> {
+    cursor.take("if exists");
+    let table = cursor.table_name(database)?;
+    let is_known = cursor.is_done()
+        || cursor.take("write")
+        || cursor.take("read local")
+        || cursor.take("read")
+        || cursor.take("disable keys")
+        || cursor.take("enable keys");
+    if !is_known || !cursor.is_done() {
+        return Err(cursor.unexpected());
+    }
+    Ok(Meaning::Structure {
+        comments: vec![],
+        about: vec![About::Code(format!("view {table}")), About::Table(table)],
+    })
+}
+
+/// A statement that may hold a comment and no other text.
+fn structure(statement: &Statement, cursor: &Cursor) -> Result<Meaning> {
+    let mut cursor = cursor.clone();
+    let mut comments = vec![];
+    while !cursor.is_done() {
+        let start = cursor.range().start;
+        if cursor.take("comment") {
+            cursor.take_symbol(b'=');
+            if cursor.kind() == Some(Kind::Text) {
+                cursor.at += 1;
+                comments.push(statement.with_space(start..cursor.end_before()));
+                continue;
+            }
+        }
+        if cursor.kind() == Some(Kind::Text) {
+            let text = unquote(cursor.bytes(), statement.quoting.backslash);
+            // MySQL writes ENCRYPTION='N' behind the name of a database.
+            if text != b"N" && text != b"Y" {
+                return Err(cursor.unexpected());
+            }
+        }
+        cursor.at += 1;
+    }
+    Ok(Meaning::Structure {
+        comments,
+        about: vec![],
+    })
+}
+
+/// Reads `DEFINER=user@host` with the space after it.
+fn read_definer(cursor: &mut Cursor) -> Result<Range<usize>> {
+    let start = cursor.range().start;
+    cursor.at += 1;
+    if !cursor.take_symbol(b'=') {
+        return Err(cursor.unexpected());
+    }
+    loop {
+        if !matches!(cursor.kind(), Some(Kind::Name | Kind::Word | Kind::Text)) {
+            return Err(cursor.unexpected());
+        }
+        cursor.at += 1;
+        if !cursor.take_symbol(b'@') {
+            break;
+        }
+    }
+    let end = cursor.end_before();
+    let after = cursor
+        .statement
+        .tokens
+        .iter()
+        .find(|token| token.range.start == end && token.kind == Kind::Space);
+    Ok(start..after.map_or(end, |token| token.range.end))
+}
+
+/// Whether a view selects nothing but `1` or `NULL` under other names.
+fn is_placeholder(mut cursor: Cursor) -> bool {
+    if !cursor.take("as select") {
+        return false;
+    }
+    loop {
+        let is_blank = cursor.take("null")
+            || cursor.bytes() == b"1" && {
+                cursor.at += 1;
+                true
+            };
+        if !(is_blank && cursor.take("as") && cursor.name().is_ok()) {
+            return false;
+        }
+        if cursor.is_done() {
+            return true;
+        }
+        if !cursor.take_symbol(b',') {
+            return false;
+        }
+    }
+}

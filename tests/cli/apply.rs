@@ -217,14 +217,7 @@ TRIGGER t BEFORE INSERT ON t FOR EACH ROW SET @a = 'z' */;\nCHANGE MASTER TO MAS
     let run = apply(&plan, dump);
     assert_eq!((run.code, run.out.as_str()), (Some(0), dump), "{}", run.err);
     for named in [
-        "  t: a, b
-",
-        "  trigger t
-",
-        "  comments
-",
-        "  definers
-",
+        "\n  t: a, b\n  comments\n  definers\n",
         "sequence q, trigger t, statements about the server",
     ] {
         assert!(run.err.contains(named), "{named}: {}", run.err);

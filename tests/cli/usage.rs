@@ -100,12 +100,12 @@ fn leaves_no_unfinished_file_after_ctrl_c() {
     while place.names().len() < 2 {
         std::thread::yield_now();
     }
-    let send = format!(
+    let script = format!(
         "import os, signal; os.kill({}, signal.CTRL_BREAK_EVENT)",
         child.id()
     );
     let sent = std::process::Command::new("python")
-        .args(["-c", &send])
+        .args(["-c", &script])
         .status()
         .unwrap();
     assert!(sent.success());

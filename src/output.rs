@@ -2,7 +2,7 @@
 //! is complete.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::{Builder, NamedTempFile};
@@ -11,8 +11,14 @@ use crate::error::Error;
 use crate::name::plain;
 
 pub(crate) enum Output {
-    Standard,
-    File { part: NamedTempFile, path: PathBuf },
+    /// It is kept aside until it is complete, so that nobody reads a part.
+    Standard {
+        part: File,
+    },
+    File {
+        part: NamedTempFile,
+        path: PathBuf,
+    },
 }
 
 impl Output {
@@ -20,7 +26,9 @@ impl Output {
     /// refused, because it can be the dump itself.
     pub(crate) fn open(path: Option<&Path>) -> Result<Self, Error> {
         let Some(path) = path.filter(|path| *path != Path::new("-")) else {
-            return Ok(Self::Standard);
+            let part =
+                tempfile::tempfile().map_err(|error| fault(&std::env::temp_dir(), &error))?;
+            return Ok(Self::Standard { part });
         };
         if path.symlink_metadata().is_ok() {
             return Err(exists(path));
@@ -41,21 +49,25 @@ impl Output {
         })
     }
 
-    pub(crate) fn is_standard(&self) -> bool {
-        matches!(self, Self::Standard)
-    }
-
     pub(crate) fn writer(&self) -> Box<dyn Write + '_> {
         match self {
-            Self::Standard => Box::new(io::stdout().lock()),
+            Self::Standard { part } => Box::new(part),
             Self::File { part, .. } => Box::new(part.as_file()),
         }
     }
 
-    /// Gives the file its name.
+    /// Gives the file its name, or writes all of it to standard output.
     pub(crate) fn finish(self) -> Result<(), Error> {
-        let Self::File { part, path } = self else {
-            return Ok(());
+        let (part, path) = match self {
+            Self::File { part, path } => (part, path),
+            Self::Standard { mut part } => {
+                let mut out = io::stdout().lock();
+                return part
+                    .rewind()
+                    .and_then(|()| io::copy(&mut part, &mut out))
+                    .and_then(|_| out.flush())
+                    .map_err(Error::Write);
+            }
         };
         part.as_file().sync_all().map_err(Error::Write)?;
         part.persist_noclobber(&path)
@@ -104,23 +116,31 @@ impl Watch {
     }
 }
 
-/// Windows keeps the unfinished file, whose name starts with `.dumpmask-`.
-#[cfg(not(unix))]
-struct Watch;
+/// Windows tells about Ctrl-C, and about a console that is closed.
+#[cfg(windows)]
+struct Watch(std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>);
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl Watch {
-    #[expect(clippy::unnecessary_wraps, reason = "the same on every system")]
     fn start() -> io::Result<Self> {
-        Ok(Self)
+        const STOPPED: i32 = 130;
+        let unfinished = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let known = std::sync::Arc::clone(&unfinished);
+        ctrlc::set_handler(move || {
+            if let Ok(Some(path)) = known.lock().as_deref() {
+                _ = std::fs::remove_file(path);
+            }
+            std::process::exit(STOPPED);
+        })
+        .map_err(io::Error::other)?;
+        Ok(Self(unfinished))
     }
 
-    #[expect(
-        clippy::unnecessary_wraps,
-        clippy::unused_self,
-        reason = "the same on every system"
-    )]
-    fn remove(self, _: &Path) -> io::Result<()> {
+    fn remove(self, path: &Path) -> io::Result<()> {
+        let path = std::path::absolute(path)?;
+        if let Ok(mut unfinished) = self.0.lock() {
+            *unfinished = Some(path);
+        }
         Ok(())
     }
 }

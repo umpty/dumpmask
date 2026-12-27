@@ -63,8 +63,9 @@ impl Server {
             "--detach",
             "--name",
             &container,
-            "--cpus=3",
-            "--memory=2g",
+            "--cpus=2",
+            "--memory=1500m",
+            "--pids-limit=400",
             "--env=MYSQL_ALLOW_EMPTY_PASSWORD=1",
             "--env=MARIADB_ALLOW_EMPTY_ROOT_PASSWORD=1",
             image,
@@ -126,11 +127,19 @@ impl Server {
         // An empty name makes the client of MySQL forget the next USE.
         arguments.extend(Some(database).filter(|name| !name.is_empty()));
         let output = self.run(self.client, &arguments, script);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if !output.status.success() {
+            let complaint = String::from_utf8_lossy(&output.stderr).into_owned();
+            let line = complaint
+                .rsplit_once("at line ")
+                .and_then(|(_, rest)| rest.split(':').next()?.parse().ok())
+                .unwrap_or(usize::MAX);
+            let script = String::from_utf8_lossy(script);
+            let table = script
+                .lines()
+                .take(line)
+                .filter(|line| line.contains("CHARSET="));
+            panic!("{:?}: {complaint}", table.last());
+        }
         String::from_utf8_lossy(&output.stdout).into_owned()
     }
 
@@ -177,7 +186,10 @@ fn keeping_all(plan: &str) -> String {
     let keep = "\"keep email phone iban card json php binary\"";
     let mut out = String::new();
     let mut is_path = false;
-    for line in plan.lines() {
+    let (decisions, seen) = plan
+        .split_once("[seen]")
+        .expect("the plan says what it saw");
+    for line in decisions.lines() {
         if let Some(rest) = line.strip_prefix("[tables.") {
             // JSON by path is written again, so the column is kept as a whole.
             let header = rest.split(" # ").next().unwrap_or(rest);
@@ -204,7 +216,7 @@ fn keeping_all(plan: &str) -> String {
         }
         out.push('\n');
     }
-    out
+    out + "[seen]" + seen
 }
 
 fn first_difference(one: &[u8], other: &[u8]) -> String {
@@ -226,6 +238,9 @@ SELECT COUNT(*) FROM users;
 SELECT COUNT(*) FROM orders;
 SELECT COUNT(*) FROM `odd ``name```;
 SELECT COUNT(*) FROM parts;
+SELECT COUNT(*) FROM countries;
+SELECT COUNT(*) FROM years;
+SELECT COUNT(*), COUNT(DISTINCT small) FROM logins;
 SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.user_id;
 SELECT COUNT(*) FROM orders o JOIN users u ON u.email = o.user_mail AND u.id = o.user_id;
 SELECT COUNT(*) FROM orders o JOIN users u ON u.id = o.friend_id;
@@ -272,6 +287,7 @@ fn nothing_real_comes_through_and_every_relation_holds() {
         try_variant(&server, variant, &truth);
     }
     try_kept_code(&server);
+    try_collations(&server, is_mariadb);
 }
 
 fn try_variant(server: &Server, variant: &str, truth: &str) {
@@ -308,7 +324,13 @@ fn try_variant(server: &Server, variant: &str, truth: &str) {
         let found = text.lines().find(|line| line.contains(real));
         assert!(found.is_none(), "{variant}: {real} in {found:?}");
     }
-    assert!(messages.contains("copied as it is: "), "{messages}");
+    // Some forms of a dump leave out which column counts.
+    let has_counters = plan.contains("a counter of the server");
+    assert_eq!(
+        messages.contains("what refers to them, copied:"),
+        has_counters,
+        "{messages}"
+    );
     assert!(!messages.to_lowercase().contains(MARKER), "{messages}");
 
     server.sql("", b"CREATE DATABASE masked");
@@ -373,4 +395,171 @@ fn try_kept_code(server: &Server) {
         b"SELECT COUNT(*) FROM plain; SELECT mark FROM marked LIMIT 1; SELECT plain(1); CALL marked(); CALL slashes();",
     );
     assert_eq!(kept, "5\nQQMARK\n2\nQQMARK; it's\nQQMARK\\\\\n");
+}
+
+/// The collations that nearly everybody uses, by the end of their names.
+const COMMON: &[&str] = &[
+    "_bin",
+    "_general_ci",
+    "_unicode_ci",
+    "_unicode_520_ci",
+    "utf8mb4_0900_ai_ci",
+    "utf8mb4_0900_as_ci",
+    "utf8mb4_0900_as_cs",
+    "_uca1400_ai_ci",
+    "_uca1400_nopad_ai_ci",
+    "latin1_swedish_ci",
+];
+
+/// Numbers that look random and are the same in every run.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.0 >> 33).expect("31 bits fit") % limit
+    }
+
+    fn word(&mut self, letters: &[char], longest: usize) -> String {
+        let length = 1 + self.below(longest);
+        let mut word: String = (0..length)
+            .map(|_| letters[self.below(letters.len())])
+            .collect();
+        if self.below(8) == 0 {
+            word.pop();
+            word.push(' ');
+        }
+        word
+    }
+}
+
+/// Lets the server say which values are different, for each collation that it
+/// has, and expects that it says the same about the invented ones.
+fn try_collations(server: &Server, is_mariadb: bool) {
+    let question: &[u8] = if is_mariadb {
+        b"SELECT DISTINCT full_collation_name, character_set_name FROM information_schema.collation_character_set_applicability ORDER BY 1"
+    } else {
+        b"SELECT collation_name, character_set_name FROM information_schema.collations ORDER BY 1"
+    };
+    let answer = server.sql("", question);
+    let collations: Vec<(&str, &str)> = answer
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, charset)| *charset != "binary")
+        .collect();
+    assert!(collations.len() > 100, "{answer}");
+    // The character sets of Unicode have the same collations each.
+    let wants_all = std::env::var_os("DUMPMASK_ALL_COLLATIONS").is_some();
+    let is_wanted = |charset: &str| {
+        wants_all
+            || !(charset.starts_with("utf8mb3")
+                || charset.starts_with("utf16")
+                || charset.starts_with("utf32")
+                || charset.starts_with("ucs2"))
+    };
+    let collations: Vec<(&str, &str)> = collations
+        .into_iter()
+        .filter(|(_, charset)| is_wanted(charset))
+        .collect();
+    // A server with thousands of tables at once asks more than a test should.
+    for (part, collations) in collations.chunks(100).enumerate() {
+        try_some_collations(server, collations, Numbers(part as u64));
+    }
+}
+
+fn try_some_collations(server: &Server, collations: &[(&str, &str)], mut numbers: Numbers) {
+    let ascii: Vec<char> = ('a'..='z')
+        .chain('A'..='Z')
+        .chain("0123-_".chars())
+        .collect();
+    let more = "éèêëÉàáâäåÅæøØöÖüÜßñÑçČčšžŁłıİığşœÿĳđþ張王李孫周αβΑΒбвгБВГйЙиё渋谷가나あア🦆";
+    let many: Vec<char> = ("aeiouyncszAEIOU".chars()).chain(more.chars()).collect();
+    let mut script = String::from(
+        "DROP DATABASE IF EXISTS words; CREATE DATABASE words CHARACTER SET utf8mb4; USE words;\n\
+SET SQL_MODE='';\n",
+    );
+    let mut counts = String::new();
+    for (place, (collation, charset)) in collations.iter().enumerate() {
+        let letters = if charset.starts_with("utf8mb") {
+            &many
+        } else {
+            &ascii
+        };
+        _ = write!(
+            script,
+            "CREATE TABLE t{place} (id INT, short VARCHAR(9), login VARCHAR(60), mail VARCHAR(80), \
+one CHAR(1), UNIQUE KEY a (short), UNIQUE KEY b (login), UNIQUE KEY c (mail), UNIQUE KEY d (one)) \
+DEFAULT CHARACTER SET {charset} COLLATE {collation};\n\
+INSERT IGNORE INTO t{place} VALUES "
+        );
+        for row in 0..60 {
+            let from = if row % 2 == 0 { &ascii } else { letters };
+            let separator = if row == 0 { "" } else { "," };
+            _ = write!(
+                script,
+                "{separator}({row},'{}','{}','{}@x.nl',{})",
+                numbers.word(from, 4),
+                numbers.word(from, 3),
+                numbers.word(from, 3).trim_end(),
+                ascii
+                    .get(row)
+                    .map_or("NULL".to_owned(), |letter| format!("'{letter}'")),
+            );
+        }
+        // The same words, written in other ways.
+        _ = write!(
+            script,
+            ";\nCREATE TABLE r{place} (login VARCHAR(60), mail VARCHAR(80)) \
+DEFAULT CHARACTER SET {charset} COLLATE {collation};\n\
+INSERT INTO r{place} SELECT login, mail FROM t{place};\n\
+INSERT INTO r{place} SELECT UPPER(login), UPPER(mail) FROM t{place} WHERE id % 2 = 0;\n\
+INSERT INTO r{place} SELECT LOWER(login), LOWER(mail) FROM t{place} WHERE id % 2 = 0;\n"
+        );
+        _ = writeln!(
+            counts,
+            "SELECT '{collation}', (SELECT COUNT(*) FROM t{place}), \
+(SELECT COUNT(*) FROM t{place} t JOIN r{place} r ON t.login = r.login), \
+(SELECT COUNT(*) FROM t{place} t JOIN r{place} r ON t.mail = r.mail);"
+        );
+    }
+    server.sql("", script.as_bytes());
+    let truth = server.sql("words", counts.as_bytes());
+    let dump = server.dump(&["words"]);
+    let (plan, _) = dumpmask(&["plan", "--mask-undecided"], &dump);
+    let plan = String::from_utf8(plan).expect("the plan is UTF-8");
+    let plan = plan.replace("login = \"code\"", "login = \"text\"");
+    for _ in 0..2 {
+        let (safe, _) = apply(&plan, &dump);
+        // Without checks MariaDB does not say which key it is about.
+        let safe = String::from_utf8_lossy(&safe).replace("UNIQUE_CHECKS=0", "UNIQUE_CHECKS=1");
+        server.sql(
+            "",
+            b"DROP DATABASE IF EXISTS masked; CREATE DATABASE masked",
+        );
+        server.sql("masked", safe.as_bytes());
+        let answers = server.sql("masked", counts.as_bytes());
+        let differ: Vec<(&str, &str)> = truth
+            .lines()
+            .zip(answers.lines())
+            .filter(|(real, invented)| real != invented)
+            .collect();
+        // In a few languages two spellings that are equal become two values. That
+        // breaks no key, and does not happen in the collations that most use.
+        let is_common = |line: &str| {
+            let name = line.split('\t').next().unwrap_or_default();
+            COMMON.iter().any(|end| name.ends_with(end))
+        };
+        assert!(
+            !differ.iter().any(|(real, _)| is_common(real)),
+            "{differ:?}"
+        );
+        let is_rare = |line: &str| line.split('\t').any(|name| name.ends_with("_ai_cs"));
+        let others = differ.iter().filter(|(real, _)| !is_rare(real));
+        assert!(others.count() <= 3, "{differ:?}");
+        assert_eq!(truth.lines().count(), collations.len());
+    }
+    server.sql("", b"DROP DATABASE words; DROP DATABASE masked");
 }

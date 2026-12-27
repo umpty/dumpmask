@@ -29,7 +29,7 @@ Tried on 2026-12-27 with a database of two tables on MariaDB 11.8 and MySQL 8.4 
 
 ## What makes this one worth using
 
-1. It copies nothing that nobody decided on. Every column, path in JSON, view, trigger, routine, event, check and default needs a decision or is harmless by its form, and all that is copied is named. What it does not know stops it.
+1. It copies nothing that nobody decided on. Every column, path in JSON, view, trigger, routine, event and every place in a definition where text can stand, listed in [definitions.md](definitions.md), needs a decision or is known by its value. All that is copied is named, and what somebody has to look at stands first. What it does not know stops it.
 2. The result loads, and its relations hold: keys are replaced by permutations, which cannot clash, and a plan that would break a unique or a foreign key is refused.
 
 ## Stack
@@ -68,10 +68,10 @@ A single value is held in memory as a whole, so a dump with one of 500 MB needs 
 | Input | Defended against |
 |---|---|
 | Arguments | Parsed into types. A result is never written over an existing file, which could be the dump |
-| Dump | Every statement, clause and value has to have a known form. A token is at most 1 GB, a statement without its rows 64 MB. Character sets in which a byte of a letter can be a backslash are refused. No message shows a value or a part of an unknown statement, only its line |
+| Dump | Every statement, clause, setting and value has to have a known form. A token is at most 1 GB, a statement without its rows 64 MB. Character sets in which a byte of a letter can be a backslash are refused. No message shows a value or a part of an unknown statement, only its line |
 | Names in the dump | Written with escapes for control and invisible characters |
 | JSON in a value | At most 128 levels deep. Keys that are not plain names do not appear in the plan |
-| Plan | At most 64 MB. Unknown parts, words and duplicates are refused |
+| Plan | At most 64 MB. Unknown parts, words and duplicates are refused, and so is a plan for something that has changed |
 | Key file | From 16 characters to 64 KB |
 
 ## Choices
@@ -83,7 +83,11 @@ A single value is held in memory as a whole, so a dump with one of 500 MB needs 
 - **Dates move within a block of 365 days**, also by a permutation. One shift for all would give away every date to somebody who knows one.
 - **A kept column is still looked at.** The plan was made on an older dump, and a column of codes can hold mail addresses today.
 - **Generated columns become `DEFAULT`.** MariaDB writes their values into a dump, computed from the real ones.
-- **Checks and partitions are proposed to be dropped**, because invented values may not pass them.
+- **Checks, partitions and computed unique keys are proposed to be dropped**, because invented values may not fit in them, and are refused while their columns are masked.
+- **What a collation calls equal comes from the servers.** The rules in `src/collation.rs` were read from all collations of MySQL and MariaDB, and `make real` lets the server judge random values in each of them. Where the servers disagree, or two letters are equal in a way that a table cannot say, two spellings become two values: that can lose a row in a join and never breaks a key.
+- **Text and mail addresses start with 15 invented letters, also where the real value is shorter.** So the same value is the same in a unique column and in any other.
+- **The plan remembers what it was made for**, as short marks with a salt. A plan written by hand has none, and the report says so.
+- **Nothing is written before the run is complete.** In a pipe the result waits in a temporary file. A program that reads the pipe would otherwise load half a dump.
 - **The databases `mysql` and `sys` are left out whole.** With their rows gone they would remove the accounts of the server that loads the result.
 
 ## Deviations
@@ -95,6 +99,7 @@ A single value is held in memory as a whole, so a dump with one of 500 MB needs 
 ## Done
 
 - No marker in the result of a database with one in every kind of place, on each supported server and with each form of dump, and the result loads with all relations intact.
+- Random unique values in every collation of the servers stay unique.
 - With everything kept, the result is the same byte for byte.
 - A dump cut off at any byte never passes as complete.
 - Every option, decision and exit code is documented and tested.

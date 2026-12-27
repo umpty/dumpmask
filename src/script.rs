@@ -5,18 +5,82 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::ops::Range;
 
+use crate::collation;
 use crate::error::{Error, Result};
 use crate::lexer::{Kind, Lexer, Quoting, Token, unquote};
 use crate::name::TableName;
+use crate::settings::{Content, content};
 use crate::statement::{Cursor, Statement, introduced, number};
-use crate::table::{Table, is_harmless};
+use crate::table::Table;
 use crate::value::Value;
 
 /// More than a definition or a routine ever needs.
 const LARGEST_STATEMENT: usize = 64 << 20;
-const LONGEST_SETTING: usize = 512;
 /// In these a byte of a letter can look like a backslash.
 const AMBIGUOUS_CHARSETS: &[&str] = &["big5", "gbk", "sjis", "cp932", "gb18030"];
+/// The variables of a server that dumps set.
+const VARIABLES: &[&str] = &[
+    "autocommit",
+    "character_set_client",
+    "character_set_results",
+    "character_set_connection",
+    "character_set_database",
+    "collation_connection",
+    "collation_database",
+    "default_storage_engine",
+    "foreign_key_checks",
+    "gtid_executed",
+    "gtid_purged",
+    "gtid_slave_pos",
+    "innodb_stats_auto_recalc",
+    "note_verbosity",
+    "sql_log_bin",
+    "sql_mode",
+    "sql_notes",
+    "sql_quote_show_create",
+    "system_versioning_insert_history",
+    "time_zone",
+    "unique_checks",
+];
+const SQL_MODES: &[&str] = &[
+    "",
+    "allow_invalid_dates",
+    "ansi",
+    "ansi_quotes",
+    "db2",
+    "empty_string_is_null",
+    "error_for_division_by_zero",
+    "high_not_precedence",
+    "ignore_bad_table_options",
+    "ignore_space",
+    "maxdb",
+    "mssql",
+    "mysql323",
+    "mysql40",
+    "no_auto_create_user",
+    "no_auto_value_on_zero",
+    "no_backslash_escapes",
+    "no_dir_in_create",
+    "no_engine_substitution",
+    "no_field_options",
+    "no_key_options",
+    "no_table_options",
+    "no_unsigned_subtraction",
+    "no_zero_date",
+    "no_zero_in_date",
+    "only_full_group_by",
+    "oracle",
+    "pad_char_to_full_length",
+    "pipes_as_concat",
+    "postgresql",
+    "real_as_float",
+    "simultaneous_assignment",
+    "strict_all_tables",
+    "strict_trans_tables",
+    "time_round_fractional",
+    "time_truncate_fractional",
+    "traditional",
+];
 const HEADS: &[&[u8]] = &[b"-- MySQL dump ", b"-- MariaDB dump "];
 const TAIL: &[u8] = b"-- Dump completed";
 
@@ -122,7 +186,9 @@ pub(crate) struct Routine {
     pub(crate) title: String,
     pub(crate) database: Option<String>,
     pub(crate) definer: Option<Range<usize>>,
-    pub(crate) is_harmless: bool,
+    pub(crate) content: Content,
+    /// The whole statement after the account that defined it.
+    pub(crate) range: Range<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -498,7 +564,7 @@ impl<R: Read> Script<R> {
             let is_stand_in =
                 statement.tokens[0].kind == Kind::Open && statement.raw.starts_with(b"/*!50001");
             let table = Table::read(statement, database)?;
-            if is_stand_in {
+            if is_stand_in && table.is_bare() {
                 return Ok(Meaning::Placeholder(table.name));
             }
             return Ok(Meaning::Table(Box::new(table)));
@@ -523,12 +589,16 @@ impl<R: Read> Script<R> {
                 if *kind == "view" && is_placeholder(cursor.clone()) {
                     return Ok(Meaning::Placeholder(name));
                 }
-                let everything = 0..statement.raw.len();
+                let start = definer
+                    .as_ref()
+                    .map_or(0, |definer: &Range<usize>| definer.end);
+                let range = start..statement.raw.len();
                 return Ok(Meaning::Code(Routine {
                     title: format!("{kind} {name}"),
                     database: name.database,
                     definer,
-                    is_harmless: is_harmless(statement, &everything),
+                    content: content(statement, &range),
+                    range,
                 }));
             }
             if cursor.kind() == Some(Kind::Text) {
@@ -539,75 +609,36 @@ impl<R: Read> Script<R> {
         Err(cursor.unexpected())
     }
 
-    /// Follows how the dump changes the way in which quotes are read.
+    /// Reads settings. Each has to be one that a dump makes, with a value that
+    /// is known for it.
     fn set(&mut self, statement: &Statement) -> Result<Meaning> {
-        const NAMES: &[&str] = &[
-            "set",
-            "session",
-            "global",
-            "local",
-            "statement",
-            "names",
-            "default",
-            "on",
-            "off",
-            "null",
-            "autocommit",
-            "sql_mode",
-            "sql_notes",
-            "note_verbosity",
-            "time_zone",
-            "unique_checks",
-            "foreign_key_checks",
-            "sql_log_bin",
-            "sql_quote_show_create",
-            "character_set_client",
-            "character_set_results",
-            "collation_connection",
-            "character_set_connection",
-            "default_storage_engine",
-            "innodb_stats_auto_recalc",
-            "system_versioning_insert_history",
-            "mysqldump_temp_log_bin",
-            "utf8",
-            "binary",
-        ];
         const REPLICATION: &[&str] = &["gtid_purged", "gtid_slave_pos", "gtid_executed"];
         let mut cursor = statement.cursor();
         cursor.at += 1;
-        if cursor.is("password") || cursor.is("role") || cursor.clone().take("default role") {
+        let start = cursor.clone();
+        if start.is("password") || start.is("role") || start.clone().take("default role") {
             return Ok(Meaning::Server(Server::Accounts));
         }
-        let mut before = None;
-        while let Some(kind) = cursor.kind() {
-            let word = String::from_utf8_lossy(cursor.bytes()).to_lowercase();
-            if REPLICATION.contains(&word.as_str()) {
-                return Ok(Meaning::Server(Server::Replication));
-            }
-            let is_value = before == Some(Kind::Symbol(b'=')) || before == Some(Kind::Word);
-            let is_known = match kind {
-                Kind::Word if is_value => is_charset(&word),
-                Kind::Word => {
-                    NAMES.contains(&word.as_str())
-                        || ["old_", "saved_", "save_"]
-                            .iter()
-                            .any(|start| word.starts_with(start))
+        if cursor.take("names") || cursor.take("character set") {
+            set_names(&mut cursor)?;
+        } else {
+            loop {
+                _ = cursor.take("session") || cursor.take("global");
+                let (name, is_own) = variable(&mut cursor)?;
+                if REPLICATION.contains(&name.as_str()) {
+                    return Ok(Meaning::Server(Server::Replication));
                 }
-                Kind::Text => is_setting(&unquote(cursor.bytes(), statement.quoting.backslash)),
-                Kind::Number => word.len() <= 2,
-                Kind::Symbol(symbol) => matches!(symbol, b'@' | b'=' | b',' | b'.' | b'+'),
-                _ => false,
-            };
-            if AMBIGUOUS_CHARSETS.contains(&word.as_str()) {
-                return Err(statement.error(format!(
-                    "the character set {word} is not supported, make the dump with utf8mb4"
-                )));
+                if !cursor.take_symbol(b'=') {
+                    return Err(cursor.unexpected());
+                }
+                set_value(&mut cursor, &name, is_own)?;
+                if !cursor.take_symbol(b',') {
+                    break;
+                }
             }
-            if !is_known {
-                return Err(cursor.unexpected());
-            }
-            before = Some(kind);
-            cursor.at += 1;
+        }
+        if !cursor.is_done() {
+            return Err(cursor.unexpected());
         }
         self.follow_mode(statement);
         Ok(Meaning::Structure {
@@ -653,69 +684,135 @@ impl<R: Read> Script<R> {
     }
 }
 
-fn is_charset(word: &str) -> bool {
-    word.len() <= 32
-        && word
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-        && [
-            "utf8",
-            "latin",
-            "ascii",
-            "binary",
-            "cp",
-            "koi8",
-            "greek",
-            "hebrew",
-            "ucs",
-            "utf",
-            "macroman",
-            "macce",
-            "dec8",
-            "hp8",
-            "swe7",
-            "armscii8",
-            "geostd8",
-            "keybcs2",
-            "tis620",
-            "euc",
-            "gb",
-            "ujis",
-            "big5",
-            "sjis",
-            "eucjpms",
-            "null",
-            "default",
-            "on",
-            "off",
-            "innodb",
-            "sql_",
-            "session",
-            "names",
-            "statement",
-        ]
-        .iter()
-        .any(|start| word.starts_with(start))
+/// The name of a variable, and whether the dump made it up.
+fn variable(cursor: &mut Cursor) -> Result<(String, bool)> {
+    let is_own = cursor.take_symbol(b'@') && !cursor.take_symbol(b'@');
+    if !is_own {
+        let place = cursor.at;
+        let is_scope = cursor.take("session") || cursor.take("global");
+        if is_scope && !cursor.take_symbol(b'.') {
+            cursor.at = place;
+        }
+    }
+    let name = cursor.name()?.to_lowercase();
+    let is_known = if is_own {
+        ["old_", "saved_", "save_"]
+            .iter()
+            .any(|start| name.starts_with(start))
+            || name == "mysqldump_temp_log_bin"
+    } else {
+        VARIABLES.contains(&name.as_str())
+    };
+    if is_known {
+        Ok((name, is_own))
+    } else {
+        Err(cursor.unexpected())
+    }
 }
 
-fn is_setting(text: &[u8]) -> bool {
-    text.len() <= LONGEST_SETTING
-        && (is_time_zone(text)
-            || text
-                .iter()
-                .all(|byte| byte.is_ascii_uppercase() || matches!(byte, b'_' | b',' | b'0'..=b'9')))
+/// Reads what stands behind `SET NAMES`.
+fn set_names(cursor: &mut Cursor) -> Result<()> {
+    read_charset(cursor)?;
+    if cursor.take("collate") {
+        read_charset(cursor)?;
+    }
+    Ok(())
+}
+
+fn read_charset(cursor: &mut Cursor) -> Result<()> {
+    let name = cursor.clone().name()?.to_lowercase();
+    if AMBIGUOUS_CHARSETS.contains(&name.as_str()) {
+        return Err(cursor.statement.error(format!(
+            "the character set {name} is not supported, make the dump with utf8mb4"
+        )));
+    }
+    if !collation::is_name(&name) {
+        return Err(cursor.unexpected());
+    }
+    cursor.at += 1;
+    Ok(())
+}
+
+/// Reads the value of a variable: another variable, or one that it can have.
+fn set_value(cursor: &mut Cursor, name: &str, is_own: bool) -> Result<()> {
+    if cursor.kind() == Some(Kind::Symbol(b'@')) {
+        variable(cursor)?;
+        return Ok(());
+    }
+    if is_own {
+        return Err(cursor.unexpected());
+    }
+    if name.starts_with("character_set") || name.starts_with("collation") {
+        if cursor.take("null") {
+            return Ok(());
+        }
+        return read_charset(cursor);
+    }
+    let is_known = match cursor.kind() {
+        Some(Kind::Text) => {
+            let text = unquote(cursor.bytes(), cursor.statement.quoting.backslash);
+            match name {
+                "sql_mode" => is_sql_mode(&text),
+                "time_zone" => is_time_zone(&text),
+                _ => false,
+            }
+        }
+        Some(Kind::Number) => cursor.bytes() == b"0" || cursor.bytes() == b"1",
+        _ => ["on", "off", "default", "innodb"]
+            .iter()
+            .any(|word| cursor.is(word)),
+    };
+    if !is_known {
+        return Err(cursor.unexpected());
+    }
+    cursor.at += 1;
+    Ok(())
+}
+
+fn is_sql_mode(text: &[u8]) -> bool {
+    let is_mode = |mode: &[u8]| {
+        SQL_MODES
+            .iter()
+            .any(|known| mode.eq_ignore_ascii_case(known.as_bytes()))
+    };
+    text.split(|byte| *byte == b',').all(is_mode)
 }
 
 fn is_time_zone(text: &[u8]) -> bool {
     const LONGEST: usize = 40;
-    let is_offset = matches!(text.first(), Some(b'+' | b'-'))
-        && text[1..].iter().all(|b| b.is_ascii_digit() || *b == b':');
-    let is_place = text.len() <= LONGEST
-        && text.contains(&b'/')
-        && text
-            .iter()
-            .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'/' | b'_' | b'-'));
-    is_offset || is_place
+    const ZONES: &[&str] = &[
+        "SYSTEM", "UTC", "GMT", "CET", "MET", "EET", "WET", "EST", "MST", "HST",
+    ];
+    const REGIONS: &[&str] = &[
+        "Africa",
+        "America",
+        "Antarctica",
+        "Arctic",
+        "Asia",
+        "Atlantic",
+        "Australia",
+        "Brazil",
+        "Canada",
+        "Chile",
+        "Etc",
+        "Europe",
+        "Indian",
+        "Mexico",
+        "Pacific",
+        "US",
+    ];
+    let Ok(text) = std::str::from_utf8(text) else {
+        return false;
+    };
+    let is_offset = text.starts_with(['+', '-'])
+        && text[1..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b':');
+    let is_place = text.split_once('/').is_some_and(|(region, place)| {
+        let is_word = |byte: u8| byte.is_ascii_alphanumeric() || b"/_-+".contains(&byte);
+        REGIONS.contains(&region) && place.bytes().all(is_word)
+    });
+    text.len() <= LONGEST && (ZONES.contains(&text) || is_offset || is_place)
 }
 
 fn has_text(statement: &Statement) -> bool {

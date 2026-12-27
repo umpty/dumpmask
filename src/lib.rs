@@ -2,6 +2,7 @@
 
 mod apply;
 pub mod cli;
+mod collation;
 mod date;
 mod decision;
 mod detect;
@@ -18,6 +19,8 @@ mod prepare;
 mod report;
 mod script;
 mod secret;
+mod seen;
+mod settings;
 mod shape;
 mod statement;
 mod survey;

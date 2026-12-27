@@ -4,9 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Number, Value as Json};
 
+use crate::collation::Collation;
 use crate::decision::Mask;
 use crate::detect::{self, Finding};
-use crate::mask::{Comparison, Masker};
+use crate::mask::{Masker, Use};
 use crate::secret::Scope;
 use crate::shape::Shape;
 use crate::value::Value;
@@ -144,8 +145,11 @@ pub(crate) fn leaf_masker(mask: Mask, scope: Scope) -> Masker {
         mask,
         Shape::Text(u64::MAX),
         scope,
-        Comparison::Folded,
-        false,
+        Collation::new(""),
+        Use {
+            is_distinct: false,
+            is_linked: false,
+        },
     )
 }
 
@@ -162,7 +166,7 @@ fn rename_keys(json: Json, keys: &mut Masker) -> Json {
                     let key = if is_plain_key(&key) {
                         key
                     } else {
-                        keys.text(key.as_bytes())
+                        keys.text(key.as_bytes()).unwrap_or_default()
                     };
                     (key, rename_keys(value, keys))
                 })

@@ -80,3 +80,37 @@ fn leaves_no_unfinished_file_after_a_signal() {
     assert_eq!((status.code(), status.signal()), (Some(143), None));
     assert_eq!(place.names(), ["plan.toml"]);
 }
+
+#[test]
+#[cfg(windows)]
+fn leaves_no_unfinished_file_after_ctrl_c() {
+    use std::os::windows::process::CommandExt;
+
+    use super::Place;
+
+    const NEW_PROCESS_GROUP: u32 = 0x200;
+    let place = Place::new();
+    let plan = place.file("plan.toml", b"version = 1\n[tables.t]\na = \"number\"\n");
+    let output = place.path("safe.sql");
+    let mut child = command(&["apply", &plan, "-", "-o", output.to_str().unwrap()])
+        .creation_flags(NEW_PROCESS_GROUP)
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take();
+    while place.names().len() < 2 {
+        std::thread::yield_now();
+    }
+    let send = format!(
+        "import os, signal; os.kill({}, signal.CTRL_BREAK_EVENT)",
+        child.id()
+    );
+    let sent = std::process::Command::new("python")
+        .args(["-c", &send])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = child.wait().unwrap();
+    drop(input);
+    assert_eq!(status.code(), Some(130));
+    assert_eq!(place.names(), ["plan.toml"]);
+}

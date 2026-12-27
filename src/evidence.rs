@@ -9,11 +9,14 @@ use crate::value::Value;
 /// One in ten long numbers passes the check of a card number by chance.
 const CARDS_AT_LEAST: u64 = 5;
 const CARDS_OF_TEN: u64 = 9;
+const DOUBTFUL_CARDS_OF_TEN: u64 = 3;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Evidence {
     pub(crate) values: u64,
     found: BTreeMap<Finding, u64>,
+    /// Values that can be phone numbers without the code of a country.
+    local_phones: u64,
 }
 
 impl Evidence {
@@ -39,7 +42,11 @@ impl Evidence {
 
     /// Counts what is in a text without counting the text.
     pub(crate) fn add_text(&mut self, text: &[u8]) {
-        for finding in detect::scan(text) {
+        let found = detect::scan(text);
+        if !found.contains(&Finding::Phone) && detect::contains_local_phone(text) {
+            self.local_phones += 1;
+        }
+        for finding in found {
             self.count(finding);
         }
     }
@@ -48,14 +55,25 @@ impl Evidence {
         *self.found.entry(finding).or_default() += 1;
     }
 
-    /// What was found and is no coincidence, with how often.
-    pub(crate) fn conclusive(&self) -> impl Iterator<Item = (Finding, u64)> {
-        self.found
-            .iter()
-            .map(|(finding, count)| (*finding, *count))
-            .filter(|(finding, count)| {
-                *finding != Finding::Card
-                    || (*count >= CARDS_AT_LEAST && count * 10 >= self.values * CARDS_OF_TEN)
-            })
+    /// What was found and is worth to name, with how often.
+    pub(crate) fn found(&self) -> BTreeMap<Finding, u64> {
+        let mut found = self.found.clone();
+        if self.local_phones > 0 {
+            *found.entry(Finding::Phone).or_default() += self.local_phones;
+        }
+        found.retain(|finding, count| {
+            *finding != Finding::Card || *count * 10 >= self.values * DOUBTFUL_CARDS_OF_TEN
+        });
+        found
+    }
+
+    /// Whether a finding is no coincidence.
+    pub(crate) fn is_certain(&self, finding: Finding) -> bool {
+        let count = self.found.get(&finding).copied().unwrap_or(0);
+        match finding {
+            Finding::Card => count >= CARDS_AT_LEAST && count * 10 >= self.values * CARDS_OF_TEN,
+            Finding::Phone => count > 0 || self.local_phones * 2 >= self.values,
+            _ => count > 0,
+        }
     }
 }

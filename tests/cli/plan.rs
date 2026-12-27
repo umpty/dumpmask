@@ -182,7 +182,8 @@ fn asks_about_code_when_one_of_two_with_the_same_name_holds_text() {
     let real = "CREATE VIEW v AS SELECT 'Jansen';\n";
     for views in [[harmless, real], [real, harmless]] {
         let plan = plan(&format!("CREATE TABLE t (id INT);\n{}", views.concat()));
-        assert_eq!(plan.matches("\"view v\"").count(), 1);
+        let code = plan.split("[seen]").next().unwrap();
+        assert_eq!(code.matches("\"view v\"").count(), 1);
         assert!(plan.contains("\"view v\" = \"DECIDE\""), "{plan}");
     }
 }

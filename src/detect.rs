@@ -185,11 +185,49 @@ fn contains_phone(value: &[u8]) -> bool {
 /// Whether the whole value can be a phone number.
 pub(crate) fn is_phone(value: &[u8]) -> bool {
     let value = value.trim_ascii();
-    let digits = value.iter().filter(|byte| byte.is_ascii_digit()).count();
     let is_formatted = value.iter().enumerate().all(|(at, byte)| {
         byte.is_ascii_digit() || is_separator(*byte) || (at == 0 && *byte == b'+')
     });
-    is_formatted && (8..=15).contains(&digits) && matches!(value.first(), Some(b'+' | b'0' | b'('))
+    let digits = value.iter().filter(|byte| byte.is_ascii_digit()).count();
+    let is_international = value.first() == Some(&b'+') && (8..=15).contains(&digits);
+    is_formatted && (is_international || is_local_phone(value))
+}
+
+/// Whether some digits are a phone number without the code of a country. They
+/// start with one zero, or with two and that code.
+fn is_local_phone(value: &[u8]) -> bool {
+    let digits: Vec<u8> = value.iter().copied().filter(u8::is_ascii_digit).collect();
+    let is_number = match digits[..] {
+        [b'0', b'0', b'1'..=b'9', ..] => (11..=15).contains(&digits.len()),
+        [b'0', b'1'..=b'9', ..] => (9..=11).contains(&digits.len()),
+        _ => false,
+    };
+    let mut separators = value.iter().filter(|byte| is_separator(**byte));
+    let is_decimal = separators.next() == Some(&b'.') && separators.next().is_none();
+    is_number && !is_decimal
+}
+
+/// Whether a phone number without the code of a country stands in a text.
+pub(crate) fn contains_local_phone(value: &[u8]) -> bool {
+    let mut rest = value;
+    while let Some(start) = rest.iter().position(|byte| matches!(byte, b'0' | b'(')) {
+        let is_start = start == 0
+            || !(rest[start - 1].is_ascii_alphanumeric() || b".,-/:+".contains(&rest[start - 1]));
+        let part = &rest[start..];
+        let end = part
+            .iter()
+            .position(|byte| !(byte.is_ascii_digit() || is_separator(*byte)))
+            .unwrap_or(part.len());
+        let number = part[..end].trim_ascii_end();
+        let is_end = part
+            .get(number.len())
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b':');
+        if is_start && is_end && is_local_phone(number) {
+            return true;
+        }
+        rest = &part[end.max(1)..];
+    }
+    false
 }
 
 fn iban_length(country: &[u8]) -> Option<usize> {
@@ -206,11 +244,16 @@ fn contains_iban(value: &[u8]) -> bool {
     }
     let mut before = b' ';
     for (at, window) in value.windows(4).enumerate() {
-        let is_start = window[..2].iter().all(u8::is_ascii_uppercase)
+        let is_country = window[..2].iter().all(u8::is_ascii_uppercase)
+            || window[..2].iter().all(u8::is_ascii_lowercase);
+        let is_start = is_country
             && window[2..].iter().all(u8::is_ascii_digit)
             && !before.is_ascii_alphanumeric();
         before = window[0];
-        let Some(length) = is_start.then(|| iban_length(&window[..2])).flatten() else {
+        let Some(length) = is_start
+            .then(|| iban_length(&window[..2].to_ascii_uppercase()))
+            .flatten()
+        else {
             continue;
         };
         let mut account = Vec::with_capacity(LONGEST_IBAN);
@@ -386,6 +429,7 @@ mod tests {
             ("(+1) x +1-202-555-0143", Finding::Phone),
             ("to NL91 ABNA 0417 1643 00, please", Finding::Iban),
             ("DE89370400440532013000", Finding::Iban),
+            ("nl91 abna 0417 1643 00", Finding::Iban),
             ("4111 1111 1111 1111", Finding::Card),
             ("{\"a\": [1]}", Finding::Json),
             ("a:1:{s:5:\"email\";s:1:\"x\";}", Finding::Php),
@@ -427,7 +471,29 @@ mod tests {
     #[test]
     fn recognizes_whole_values() {
         assert!(is_email(b"a@b.nl") && !is_email(b"to a@b.nl") && !is_email(b"a@b.nl, c@d.nl"));
-        assert!(is_phone(b"06-12345678") && !is_phone(b"12345678") && !is_phone(b"06 call me"));
+        for number in [
+            "0612345678",
+            "06-12345678",
+            "(020) 123 4567",
+            "020 1234567",
+            "0031612345678",
+        ] {
+            assert!(is_phone(number.as_bytes()), "{number}");
+            let text = format!("bel {number}, na zessen");
+            assert!(contains_local_phone(text.as_bytes()), "{text}");
+        }
+        for other in [
+            "12345678",
+            "06 call me",
+            "00012345678",
+            "01-02-2024",
+            "0.123456789",
+            "2024-01-02 03:04:05",
+            "10.0.0.1",
+        ] {
+            assert!(!is_phone(other.as_bytes()), "{other}");
+            assert!(!contains_local_phone(other.as_bytes()), "{other}");
+        }
         assert!(is_iban(b"nl91abna0417164300") && !is_iban(b"NL92ABNA0417164300"));
         assert!(is_national_number(b"111222333") && !is_national_number(b"111222334"));
         assert!(is_ip(b"::1") && is_ip(b"10.0.0.1") && !is_ip(b"10.0.0.300"));

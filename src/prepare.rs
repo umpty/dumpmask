@@ -10,16 +10,15 @@ use crate::detect::Finding;
 use crate::error::Result;
 use crate::evidence::Evidence;
 use crate::json::{self, Leaf};
-use crate::mask::{Masker, renamed_member};
+use crate::mask::{Masker, Use, renamed_member};
 use crate::name::{ColumnName, TableName, plain};
-use crate::plan::{Choice, ColumnPlan, Extent};
+use crate::plan::{Choice, ColumnPlan, Extent, toml_text};
+use crate::settings::Content;
 use crate::shape::Shape;
 use crate::statement::{Edits, Statement};
-use crate::table::{Code, Column, Table};
+use crate::table::{Code, CodeKind, Column, Table};
 use crate::value::Value;
-
-/// Shorter parts of a value are soon the same.
-const SHORTEST_PREFIX: u64 = 13;
+use crate::words;
 
 /// What was asked, or why it cannot be.
 type Outcome<T> = std::result::Result<T, String>;
@@ -35,7 +34,7 @@ impl<W: Write> Applier<'_, W> {
             self.inner_comments(statement, &mut edits);
         }
         for code in &table.code {
-            match self.table_code(statement, code) {
+            match self.table_code(statement, table, code) {
                 Ok(true) => {}
                 Ok(false) => edits.push((code.range.clone(), vec![])),
                 Err(problem) => problems.push(problem),
@@ -52,6 +51,7 @@ impl<W: Write> Applier<'_, W> {
                     name: column.name.clone(),
                     shape: column.shape.clone(),
                     action,
+                    is_counter: column.is_counter,
                     evidence: Evidence::default(),
                     inside: BTreeSet::new(),
                 }),
@@ -96,7 +96,7 @@ impl<W: Write> Applier<'_, W> {
     }
 
     /// Decides on a part of a definition. Returns whether it stays.
-    fn table_code(&mut self, statement: &Statement, code: &Code) -> Outcome<bool> {
+    fn table_code(&mut self, statement: &Statement, table: &Table, code: &Code) -> Outcome<bool> {
         let accepted = match self.plan.code.get(&code.title) {
             Some(Choice::Drop) if code.can_drop => {
                 self.report.dropped_code.push(plain(&code.title));
@@ -106,7 +106,9 @@ impl<W: Write> Applier<'_, W> {
                 return Err(format!("{} cannot be left out", plain(&code.title)));
             }
             Some(Choice::Keep(accepted)) => accepted.as_slice(),
-            _ if code.is_harmless && !code.is_check => return Ok(true),
+            _ if code.content == Content::Nothing && code.kind == CodeKind::Other => {
+                return Ok(true);
+            }
             _ => {
                 return Err(format!(
                     "the plan has no decision for {}",
@@ -114,7 +116,28 @@ impl<W: Write> Applier<'_, W> {
                 ));
             }
         };
-        self.keep_code(statement, &code.title, &code.range, accepted);
+        let needs_real_values = matches!(
+            code.kind,
+            CodeKind::Check | CodeKind::Partitions | CodeKind::UniqueExpression
+        );
+        if needs_real_values && self.plan.extent(&table.name) == Extent::Everything {
+            let is_masked =
+                |name: &&String| !matches!(self.whole(&table.name, name), Some(Decision::Keep(_)));
+            let masked: Vec<&str> = code
+                .columns
+                .iter()
+                .filter(is_masked)
+                .map(String::as_str)
+                .collect();
+            if !masked.is_empty() {
+                return Err(format!(
+                    "{} fits the real values only, so drop it, or also keep {}",
+                    plain(&code.title),
+                    plain(&masked.join(", "))
+                ));
+            }
+        }
+        self.keep_code(statement, &code.title, &code.range, code.content, accepted)?;
         Ok(true)
     }
 
@@ -150,9 +173,10 @@ impl<W: Write> Applier<'_, W> {
         match decision {
             Decision::Computed => Ok(Action::Computed),
             Decision::Keep(accepted) => {
-                if has_rows {
-                    self.report.kept.push(plain(&name.to_string()));
-                }
+                self.check_seen(
+                    &name.to_string(),
+                    &self.plan.salt.column(&name.to_string(), column),
+                )?;
                 self.look_at_definition(&name, column, &accepted);
                 Ok(Action::Keep)
             }
@@ -201,13 +225,18 @@ impl<W: Write> Applier<'_, W> {
         let mut leaves = BTreeMap::new();
         for (path, decision) in paths {
             let shown = format!("{name} at {path}");
+            let title = format!("{} at {path}", name.column);
             let leaf = match decision {
                 Decision::Mask(mask) => {
                     let scope = self.key.scope(&scope_name(mask, &shown));
                     Leaf::Mask(Box::new(json::leaf_masker(mask, scope)))
                 }
                 Decision::Keep(accepted) => {
-                    self.report.kept.push(plain(&shown));
+                    self.report
+                        .chosen
+                        .entry(name.table.clone())
+                        .or_default()
+                        .push(plain(&title));
                     Leaf::Keep(accepted)
                 }
                 _ => continue,
@@ -223,7 +252,31 @@ impl<W: Write> Applier<'_, W> {
                 written(&Value::Text(masked), table.backslash),
             ));
         }
+        self.name_keys(name);
         Ok(Action::Paths(leaves))
+    }
+
+    fn name_keys(&mut self, name: &ColumnName) {
+        let columns = self.report.keys.entry(name.table.clone()).or_default();
+        columns.push(plain(&name.column));
+    }
+
+    /// Checks that something that is copied is what the plan was made for.
+    pub(crate) fn check_seen(&mut self, title: &str, now: &str) -> Outcome<()> {
+        match self.plan.seen.get(title) {
+            Some(seen) if seen.split(", ").any(|seen| seen == now) => Ok(()),
+            Some(seen) => Err(format!(
+                "{} is not what the plan was made for: it was {}, and is {now}. Look at it, and when keep is still right write {} = {} under [seen]",
+                plain(title),
+                plain(seen),
+                toml_text(title),
+                toml_text(now)
+            )),
+            None => {
+                self.report.unseen.push(plain(title));
+                Ok(())
+            }
+        }
     }
 
     /// Looks at the default and the list of a column whose definition stays.
@@ -256,8 +309,11 @@ impl<W: Write> Applier<'_, W> {
             mask,
             column.shape.clone(),
             scope,
-            column.comparison,
-            is_unique || is_followed,
+            column.collation,
+            Use {
+                is_distinct: is_unique || is_followed,
+                is_linked: is_followed,
+            },
         );
         if has_rows {
             check_mask(mask, table, column, is_unique, is_followed)?;
@@ -283,11 +339,18 @@ impl<W: Write> Applier<'_, W> {
                 edits.push((range.clone(), names.join(",").into_bytes()));
             } else {
                 let name = table.name.column(&column.name).folded();
+                let seen = self.plan.salt.column(&name.to_string(), column);
+                self.check_seen(&name.to_string(), &seen)?;
                 self.report
-                    .kept
-                    .push(format!("the list of {}", plain(&name.to_string())));
+                    .chosen
+                    .entry(name.table.clone())
+                    .or_default()
+                    .push(format!("the list of {}", plain(&name.column)));
                 self.look_at_definition(&name, column, &[]);
             }
+        }
+        if has_rows && mask == Mask::Text && column.shape == Shape::Json {
+            self.name_keys(&table.name.column(&column.name).folded());
         }
         Ok(Action::Mask(Box::new(masker)))
     }
@@ -297,7 +360,7 @@ impl<W: Write> Applier<'_, W> {
         for reference in &table.references {
             let Some(target_table) = self.plan.known(&reference.table) else {
                 let (from, to) = (table.name.to_string(), reference.table.to_string());
-                self.report.notes.push(format!(
+                self.report.doubts.push(format!(
                     "{} refers to {}, which is not in the dump",
                     plain(&from),
                     plain(&to)
@@ -358,6 +421,10 @@ pub(crate) fn check_mask(
             "cannot be {word}: it is part of a unique key, and two rows could get the same value"
         ));
     }
+    let room = match column.shape {
+        Shape::Text(room) | Shape::Binary(room) => room,
+        _ => u64::MAX,
+    };
     let lengths = table
         .keys
         .iter()
@@ -365,9 +432,19 @@ pub(crate) fn check_mask(
         .flat_map(|key| &key.columns)
         .filter(|(name, _)| name.eq_ignore_ascii_case(&column.name))
         .filter_map(|(_, length)| *length);
-    if mask != Mask::Null && lengths.min().is_some_and(|length| length < SHORTEST_PREFIX) {
+    // Text and mail addresses start with what makes them differ.
+    let is_enough = |length: u64| {
+        length >= room
+            || (matches!(mask, Mask::Text | Mask::Email) && length >= words::TAG_LENGTH as u64)
+    };
+    if mask != Mask::Null && !lengths.min().is_none_or(is_enough) {
         return Err(format!(
-            "cannot be {word}: only its first characters are in a unique key"
+            "cannot be {word}: only its first characters are in a unique key, use null{}",
+            if room >= words::TAG_LENGTH as u64 {
+                " or text"
+            } else {
+                ""
+            }
         ));
     }
     Ok(())

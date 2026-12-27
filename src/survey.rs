@@ -9,14 +9,17 @@ use crate::apply::{Nothing, describe};
 use crate::decision::{Mask, fitting};
 use crate::error::{Error, Result};
 use crate::facts::{Facts, Kind};
-use crate::mask::Masker;
+use crate::mask::{Masker, SHORTEST_TAG, Use};
 use crate::name::{ColumnName, TableName, plain};
-use crate::plan::{ROWS, VERSION, toml_key, toml_text};
+use crate::plan::{ROWS, SALT, VERSION, toml_key, toml_text};
 use crate::prepare::check_mask;
-use crate::script::{Item, Meaning, Raw, Rows, Script, Server};
+use crate::script::{Insert, Item, Meaning, Raw, Routine, Rows, Script, Server};
 use crate::secret::Key;
+use crate::seen::Salt;
+use crate::settings::Content;
 use crate::shape::Shape;
-use crate::table::{Column, Table};
+use crate::statement::Statement;
+use crate::table::{Code, CodeKind, Column, Table};
 
 const DECIDE: &str = "DECIDE";
 /// Databases with the accounts and settings of the server itself.
@@ -56,91 +59,178 @@ struct Line {
 /// Reads a dump and writes the plan for it.
 pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
     let mut script = Script::new(input);
-    let mut tables: Vec<Seen> = vec![];
-    let mut places: HashMap<TableName, usize> = HashMap::new();
-    let mut code: Vec<Part> = vec![];
-    let mut server: BTreeMap<Server, usize> = BTreeMap::new();
-    let mut undefined: BTreeSet<TableName> = BTreeSet::new();
+    let (salt, salt_text) = Salt::random()
+        .map_err(|error| Error::Refused(format!("the system gives no random salt: {error}")))?;
+    let mut reader = Reader {
+        salt,
+        marks: vec![],
+        tables: vec![],
+        places: HashMap::new(),
+        code: vec![],
+        server: BTreeMap::new(),
+        undefined: BTreeSet::new(),
+    };
     while let Some(item) = script.next()? {
         match item {
             Item::Statement(statement, Meaning::Table(table)) => {
-                let is_system = is_system(table.name.database.as_deref());
-                for part in table.code.iter().filter(|_| !is_system) {
-                    let (decision, reason) = match (part.is_check, part.can_drop) {
-                        (true, _) => ("drop", "invented values may not pass it"),
-                        _ if part.is_harmless => continue,
-                        (_, true) if part.title.starts_with("partitions ") => {
-                            ("drop", "invented values may not fit in it")
-                        }
-                        (_, true) => (DECIDE, "holds text: keep or drop"),
-                        (_, false) => (DECIDE, "holds text: keep is the only choice"),
-                    };
-                    add_code(&mut code, (part.title.clone(), decision, reason.to_owned()));
-                }
-                let facts = table.columns.iter().map(|_| Facts::default()).collect();
-                if places.insert(table.name.clone(), tables.len()).is_some() {
-                    return Err(statement.error("a table is defined a second time"));
-                }
-                tables.push(Seen {
-                    table: *table,
-                    facts,
-                });
+                reader.table(&statement, *table)?;
             }
-            Item::Statement(_, Meaning::Code(routine)) => {
-                let (decision, reason) = if is_system(routine.database.as_deref()) {
-                    ("drop", "the server itself")
-                } else if routine.is_harmless {
-                    ("keep", "holds no text")
-                } else {
-                    (DECIDE, "holds text or comments: keep or drop")
-                };
-                add_code(&mut code, (routine.title, decision, reason.to_owned()));
+            Item::Statement(statement, Meaning::Code(routine)) => {
+                reader.routine(&statement, &routine);
             }
-            Item::Statement(_, Meaning::Server(kind)) => *server.entry(kind).or_default() += 1,
+            Item::Statement(_, Meaning::Server(kind)) => {
+                *reader.server.entry(kind).or_default() += 1;
+            }
             Item::Statement(..) | Item::Plain(_) | Item::Comment(_) => {}
-            Item::Insert(statement, insert) => {
-                let Some(seen) = places
-                    .get(&insert.table)
-                    .and_then(|place| tables.get_mut(*place))
-                else {
-                    undefined.insert(insert.table);
-                    script.rows(&mut Nothing)?;
-                    continue;
-                };
-                let places = match &insert.columns {
-                    None => (0..seen.table.columns.len()).collect(),
-                    Some(names) => names
-                        .iter()
-                        .map(|name| seen.table.column(name))
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or_else(|| {
-                            statement.error("these rows name a column that the table does not have")
-                        })?,
-                };
-                script.rows(&mut Counter { seen, places })?;
-            }
+            Item::Insert(statement, insert) => reader.rows(&mut script, &statement, insert)?,
         }
     }
-    if tables.is_empty() {
+    if reader.tables.is_empty() {
         return Err(Error::Refused(
             "the dump defines no table: make it without --no-create-info".to_owned(),
         ));
     }
-    let survey = Proposal {
-        roots: roots(&tables),
-        tables: &tables,
+    let proposal = Proposal {
+        roots: roots(&reader.tables),
+        tables: &reader.tables,
         undecided,
     };
-    let mut survey = survey.write(&code, &server);
-    for name in undefined {
-        _ = writeln!(
-            survey.toml,
-            "\n[tables.{}]\n{} = \"drop\" # the dump has rows and no definition",
-            toml_key(&name.to_string()),
-            toml_text(ROWS)
+    let mut survey = proposal.write(&reader.code, &reader.server);
+    reader.finish(&salt_text, &mut survey.toml);
+    Ok(survey)
+}
+
+/// Collects what a dump holds.
+struct Reader {
+    salt: Salt,
+    /// What stands under `[seen]`.
+    marks: Vec<(String, String)>,
+    tables: Vec<Seen>,
+    places: HashMap<TableName, usize>,
+    code: Vec<Part>,
+    server: BTreeMap<Server, usize>,
+    /// Tables with rows and without a definition.
+    undefined: BTreeSet<TableName>,
+}
+
+impl Reader {
+    fn table(&mut self, statement: &Statement, table: Table) -> Result<()> {
+        if self
+            .places
+            .insert(table.name.clone(), self.tables.len())
+            .is_some()
+        {
+            return Err(statement.error("a table is defined a second time"));
+        }
+        let facts = table.columns.iter().map(|_| Facts::default()).collect();
+        if !is_system(table.name.database.as_deref()) {
+            for part in &table.code {
+                let mark = self.salt.mark(&part.title, statement.bytes(&part.range));
+                self.marks.push((part.title.clone(), mark));
+                if let Some((decision, reason)) = proposed_code(part) {
+                    add_code(
+                        &mut self.code,
+                        (part.title.clone(), decision, reason.to_owned()),
+                    );
+                }
+            }
+            for column in &table.columns {
+                let title = table.name.column(&column.name).folded().to_string();
+                let kind = self.salt.column(&title, column);
+                self.marks.push((title, kind));
+            }
+        }
+        self.tables.push(Seen { table, facts });
+        Ok(())
+    }
+
+    fn routine(&mut self, statement: &Statement, routine: &Routine) {
+        let (decision, reason) = if is_system(routine.database.as_deref()) {
+            ("drop", "the server itself")
+        } else {
+            let mark = self
+                .salt
+                .mark(&routine.title, statement.bytes(&routine.range));
+            self.marks.push((routine.title.clone(), mark));
+            match routine.content {
+                Content::Nothing => ("keep", "holds no text"),
+                Content::Short => ("keep", "holds short texts only"),
+                Content::Text => (DECIDE, "holds text or comments: keep or drop"),
+            }
+        };
+        add_code(
+            &mut self.code,
+            (routine.title.clone(), decision, reason.to_owned()),
         );
     }
-    Ok(survey)
+
+    fn rows<R: Read>(
+        &mut self,
+        script: &mut Script<R>,
+        statement: &Statement,
+        insert: Insert,
+    ) -> Result<()> {
+        let place = self.places.get(&insert.table);
+        let Some(seen) = place.and_then(|place| self.tables.get_mut(*place)) else {
+            self.undefined.insert(insert.table);
+            return script.rows(&mut Nothing);
+        };
+        let places = match &insert.columns {
+            None => (0..seen.table.columns.len()).collect(),
+            Some(names) => names
+                .iter()
+                .map(|name| seen.table.column(name))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    statement.error("these rows name a column that the table does not have")
+                })?,
+        };
+        script.rows(&mut Counter { seen, places })
+    }
+
+    fn finish(mut self, salt: &str, out: &mut String) {
+        for name in self.undefined {
+            _ = writeln!(
+                out,
+                "\n[tables.{}]\n{} = \"drop\" # the dump has rows and no definition",
+                toml_key(&name.to_string()),
+                toml_text(ROWS)
+            );
+        }
+        _ = writeln!(
+            out,
+            "\n# Written by dumpmask, to notice when something that is kept becomes something else.\n[seen]\n{SALT} = \"{salt}\""
+        );
+        self.marks.sort();
+        self.marks.dedup_by(|next, first| {
+            // Two pieces of code can have the same name, and each has its mark.
+            let is_same = next.0 == first.0;
+            if is_same && next.1 != first.1 {
+                first.1 = format!("{}, {}", first.1, next.1);
+            }
+            is_same
+        });
+        for (title, mark) in self.marks {
+            _ = writeln!(out, "{} = \"{mark}\"", toml_text(&title));
+        }
+    }
+}
+
+/// What to do with a part of a definition, and why. `None` when there is
+/// nothing to decide.
+fn proposed_code(part: &Code) -> Option<(&'static str, &'static str)> {
+    Some(match (part.kind, part.content) {
+        (CodeKind::Check, _) => ("drop", "invented values may not pass it"),
+        (CodeKind::Partitions, _) => ("drop", "invented values may have no place in it"),
+        (CodeKind::UniqueExpression, _) => ("drop", "invented values may not be unique in it"),
+        (CodeKind::Hash, Content::Nothing | Content::Short) => {
+            ("keep", "every value has a place in it")
+        }
+        (CodeKind::Other, Content::Nothing) => return None,
+        (CodeKind::Other, Content::Short) => ("keep", "holds short texts only"),
+        _ if part.can_drop => (DECIDE, "holds text: keep or drop"),
+        _ => (DECIDE, "holds text: keep is the only choice"),
+    })
 }
 
 /// The title, the decision and the reason for a piece of code.
@@ -365,7 +455,13 @@ impl Proposal<'_> {
             line.reason += ", with keys that are no names";
         }
         let is_followed = self.roots.values().any(|root| *root == name);
-        let fits = |mask: Mask| fits(mask, &seen.table, column, is_followed);
+        let is_unique = is_followed || seen.table.has_unique(&column.name);
+        let is_cramped = is_unique
+            && (facts.foreign > 0 || column.collation.has_gaps())
+            && matches!(column.shape, Shape::Text(room) if room < SHORTEST_TAG as u64);
+        let fits = |mask: Mask| {
+            !(mask == Mask::Code && is_cramped) && fits(mask, &seen.table, column, is_followed)
+        };
         let safe = [
             fitting(&column.shape, is_followed),
             fitting(&column.shape, true),
@@ -488,8 +584,11 @@ fn fits(mask: Mask, table: &Table, column: &Column, is_followed: bool) -> bool {
         mask,
         column.shape.clone(),
         Key::derived_from(b"only the length counts").scope(""),
-        column.comparison,
-        is_unique || is_followed,
+        column.collation,
+        Use {
+            is_distinct: is_unique || is_followed,
+            is_linked: is_followed,
+        },
     );
     check_mask(mask, table, column, is_unique, is_followed).is_ok() && masker.too_short().is_none()
 }

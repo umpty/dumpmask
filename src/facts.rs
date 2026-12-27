@@ -32,6 +32,8 @@ pub(crate) struct Facts {
     php: u64,
     sentences: u64,
     numbers: u64,
+    /// Values with a letter outside a to z.
+    pub(crate) foreign: u64,
     /// The lowest and the highest whole number.
     pub(crate) span: Option<(i64, i64)>,
     pub(crate) evidence: Evidence,
@@ -101,6 +103,7 @@ impl Facts {
             let (least, most) = self.span.unwrap_or((number, number));
             self.span = Some((least.min(number), most.max(number)));
         }
+        self.foreign += u64::from(!bytes.is_ascii());
         let words = bytes.split(u8::is_ascii_whitespace).count();
         for (count, is_one) in [
             (&mut self.emails, detect::is_email(bytes)),

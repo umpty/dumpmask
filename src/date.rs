@@ -43,7 +43,7 @@ pub(crate) fn shift(text: &str, range: Range, scope: &Scope) -> Option<String> {
         digits(&date[5..7])?,
         digits(&date[8..])?,
     );
-    if &date[7..8] != "-" || month > 12 || day > 31 {
+    if &date[7..8] != "-" || month > 12 || day > days_in(year, month) {
         return None;
     }
     let clock = match rest.as_bytes().first() {
@@ -150,8 +150,11 @@ fn shift_time(text: &str, scope: &Scope) -> Option<String> {
         None => ("", text),
     };
     let clock = Clock::parse(rest)?;
-    if clock.seconds == 0 || clock.seconds > LONGEST_TIME {
-        return (clock.seconds == 0).then(|| text.to_owned());
+    if clock.seconds > LONGEST_TIME {
+        return None;
+    }
+    if clock.seconds == 0 {
+        return Some(sign.to_owned() + &clock.with(0, scope));
     }
     let mut moved = clock.seconds;
     loop {
@@ -173,7 +176,10 @@ impl<'a> Clock<'a> {
         let (clock, fraction) = text.split_once('.').unwrap_or((text, ""));
         let mut parts = clock.split(':');
         let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
-        if parts.next().is_some() || hours.len() > 3 || !fraction.bytes().all(is_digit) {
+        if parts.next().is_some()
+            || !(2..=3).contains(&hours.len())
+            || !fraction.bytes().all(is_digit)
+        {
             return None;
         }
         let (hours, minutes, seconds) = (digits(hours)?, digits(minutes)?, digits(seconds)?);
@@ -197,9 +203,13 @@ impl<'a> Clock<'a> {
                 .bytes()
                 .map(|digit| u32::from(digit - b'0'))
                 .collect();
+            let radix = vec![10; digits.len()];
+            // No fraction stays none, and no other one becomes none.
             if digits.iter().any(|digit| *digit != 0) {
-                let radix = vec![10; digits.len()];
                 scope.permute(&mut digits, &radix, b"fraction");
+                while digits.iter().all(|digit| *digit == 0) {
+                    scope.permute(&mut digits, &radix, b"fraction");
+                }
             }
             text.push('.');
             text.extend(
@@ -219,6 +229,16 @@ fn is_digit(byte: u8) -> bool {
 fn digits(text: &str) -> Option<i64> {
     let is_number = !text.is_empty() && text.bytes().all(is_digit);
     is_number.then(|| text.parse().ok()).flatten()
+}
+
+fn days_in(year: i64, month: i64) -> i64 {
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    match month {
+        2 if is_leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// Days since 1970-01-01, after Howard Hinnant's public description.

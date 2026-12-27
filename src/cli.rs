@@ -48,8 +48,8 @@ Decisions for a column:
   follow a.b   the same as column b of table a, so that equal values stay equal
   computed     the server fills it in
   null, empty  no value, or an empty one that the type allows
-  text         invented words of the same length. In an ENUM or SET it renames
-               the values
+  text         invented words, at least 15 letters and otherwise as long. In an
+               ENUM or SET it renames the values and hides their order
   name, first-name, last-name, email, phone, iban, ip
                an invented one. email uses example.com, phone the unused country
                code 999, iban valid check digits
@@ -68,8 +68,9 @@ Example:
   mariadb-dump shop | dumpmask plan > plan.toml";
 
 const APPLY_HELP: &str = "\
-Without --output a run that stops has written the first part of the result.
-What was written is masked, but it is not the whole dump: look at the exit code.
+The result appears when it is complete, also in a pipe: until then it stands in
+a file of the system for temporary ones, which nobody else can open. A run that
+stops writes nothing.
 
 Example:
   mariadb-dump shop | dumpmask apply plan.toml --output safe.sql";
@@ -108,8 +109,9 @@ struct PlanArguments {
     /// The dump, or - for standard input
     #[arg(default_value = "-")]
     dump: PathBuf,
-    /// Decide on everything: mask the columns and leave out the code that you
-    /// would have to look at
+    /// Decide on everything that can be decided: mask the columns and leave out
+    /// the code that you would have to look at. DECIDE stays at a generated
+    /// column with text in its expression
     #[arg(long)]
     mask_undecided: bool,
     /// Write the plan to this new file instead of standard output
@@ -306,15 +308,19 @@ fn run_apply(arguments: &ApplyArguments) -> Result<(), Error> {
     };
     let output = Output::open(arguments.output.as_deref())?;
     let writer = BufWriter::with_capacity(BUFFER, output.writer());
-    let report = apply(open(&arguments.dump)?, &plan, &key, writer)?;
-    complain(&report);
+    let report = apply(open(&arguments.dump)?, &plan, &key, writer).map_err(unwritten)?;
     if !report.is_good() {
-        let mut problems = report.problems().to_vec();
-        if output.is_standard() {
-            problems
-                .push("the result was written already, with these values: remove it".to_owned());
-        }
-        return Err(Error::Refused(problems.join("\n")));
+        return Err(unwritten(Error::Refused(report.problems().join("\n"))));
     }
-    output.finish()
+    output.finish()?;
+    _ = io::stderr().write_all(report.to_string().as_bytes());
+    Ok(())
+}
+
+/// Says that there is no result, because a run that stops has none.
+fn unwritten(error: Error) -> Error {
+    match error {
+        Error::Write(_) => error,
+        error => Error::Refused(format!("{error}\nstopped, and nothing was written")),
+    }
 }

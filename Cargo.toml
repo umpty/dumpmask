@@ -68,3 +68,6 @@ signal-hook = "0.4.6"
 [[bench]]
 name = "budgets"
 harness = false
+
+[target.'cfg(windows)'.dependencies]
+ctrlc = "3.5"

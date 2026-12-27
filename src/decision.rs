@@ -109,7 +109,7 @@ impl Mask {
             ),
             Shape::Geometry(_) | Shape::Vector | Shape::Unknown => (false, "null or empty"),
             Shape::Uuid => (self == Self::Code, "code"),
-            Shape::Inet4 | Shape::Inet6 => (matches!(self, Self::Ip | Self::Code), "ip"),
+            Shape::Inet4 | Shape::Inet6 => (self == Self::Ip, "ip"),
         };
         let is_blank = self == Self::Null || (self == Self::Empty && *shape != Shape::Unknown);
         (!fits && !is_blank).then_some(instead)
@@ -118,7 +118,7 @@ impl Mask {
 
 /// The mask that fits a type when nothing is known about the values.
 pub(crate) fn fitting(shape: &Shape, is_unique: bool) -> Mask {
-    const SHORT: u64 = 13;
+    const SHORT: u64 = 15;
     match shape {
         Shape::Integer { is_flag: true, .. } | Shape::Bit(_) if !is_unique => Mask::Random,
         Shape::Integer { .. } | Shape::Decimal | Shape::Float { .. } | Shape::Bit(_) => {

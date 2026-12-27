@@ -27,11 +27,11 @@ const LAST_NAME_ENDS: &[&str] = &[
     "ley", "man", "mere", "stad", "ton",
 ];
 
-/// Letters and digits that are not mistaken for one another, 32 of them.
-const TAG_LETTERS: &[u8; 32] = b"abcdefghjkmnpqrstuvwxyz023456789";
-/// 65 bits: among ten million values two are the same once in half a million
-/// runs.
-pub(crate) const TAG_LENGTH: usize = 13;
+/// Letters that differ in every collation, 18 of them, and so do their
+/// capitals from all others.
+const TAG_LETTERS: &[u8; 18] = b"abcdefghklmopqrsxz";
+/// 62 bits: among ten million values two are the same once in 130,000 runs.
+pub(crate) const TAG_LENGTH: usize = 15;
 
 pub(crate) fn first_name(dice: &mut Dice) -> String {
     dice.pick(FIRST_NAMES).to_owned()
@@ -41,10 +41,18 @@ pub(crate) fn last_name(dice: &mut Dice) -> String {
     dice.pick(LAST_NAME_STARTS).to_owned() + dice.pick(LAST_NAME_ENDS)
 }
 
+/// Two of these letters that some language counts as one.
+const PAIRS: &[&str] = &["aa", "ch", "cs", "dz", "ll", "sz", "zs"];
+
 pub(crate) fn tag(dice: &mut Dice, length: usize) -> String {
-    (0..length)
-        .map(|_| char::from(TAG_LETTERS[dice.below(32) as usize]))
-        .collect()
+    let mut tag = String::with_capacity(length);
+    while tag.len() < length {
+        tag.push(char::from(TAG_LETTERS[dice.below(18) as usize]));
+        if PAIRS.iter().any(|pair| tag.ends_with(pair)) {
+            tag.pop();
+        }
+    }
+    tag
 }
 
 /// Appends invented words until the text has exactly this many characters.

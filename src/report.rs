@@ -1,4 +1,5 @@
-//! What a run says about its result. It names all that was copied.
+//! What a run says about its result. What somebody has to look at stands
+//! first.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
@@ -9,6 +10,9 @@ use crate::evidence::Evidence;
 use crate::name::{TableName, plain};
 use crate::script::Server;
 
+/// Names of columns by table.
+pub(crate) type ByTable = BTreeMap<TableName, Vec<String>>;
+
 #[derive(Debug, Default)]
 pub(crate) struct Report {
     pub(crate) rows: u64,
@@ -17,14 +21,24 @@ pub(crate) struct Report {
     pub(crate) definers: usize,
     pub(crate) server: BTreeMap<Server, usize>,
     pub(crate) keeps_server: bool,
-    pub(crate) kept: Vec<String>,
+    /// Columns that somebody chose to copy.
+    pub(crate) chosen: ByTable,
+    /// Counters of the server, and the columns that refer to them.
+    pub(crate) counters: ByTable,
+    /// What the plan does not say what it was made for.
+    pub(crate) unseen: Vec<String>,
+    /// Code with texts that was copied.
+    pub(crate) code: Vec<String>,
+    /// Code without texts of more than two letters, and settings.
+    pub(crate) plain_code: Vec<String>,
+    /// Columns with JSON whose keys stay.
+    pub(crate) keys: ByTable,
     pub(crate) emptied: Vec<String>,
     pub(crate) dropped_tables: BTreeSet<TableName>,
     pub(crate) dropped_code: Vec<String>,
     /// Tables of the plan that the dump does not have.
     pub(crate) absent: Vec<String>,
-    /// What the reader should know besides.
-    pub(crate) notes: Vec<String>,
+    pub(crate) doubts: Vec<String>,
     /// Real data that may have come through.
     pub(crate) problems: Vec<String>,
 }
@@ -40,17 +54,70 @@ impl Report {
     }
 
     pub(crate) fn look_at(&mut self, name: &str, evidence: &Evidence, accepted: &[Finding]) {
-        for (finding, count) in evidence.conclusive() {
-            if !accepted.contains(&finding) {
+        for (finding, count) in evidence.found() {
+            if accepted.contains(&finding) {
+                continue;
+            }
+            let (name, what) = (plain(name), finding.description());
+            if evidence.is_certain(finding) {
                 self.problems.push(format!(
-                    "{} is kept and holds {} ({count} times): mask it, or write \"keep {}\"",
-                    plain(name),
-                    finding.description(),
+                    "{name} is kept and holds {what} ({count} times): mask it, or write \"keep {}\"",
                     finding.word()
+                ));
+            } else {
+                self.doubts.push(format!(
+                    "{name}: {count} of {} values can be {what}",
+                    evidence.values
                 ));
             }
         }
     }
+
+    fn write_first(&self, out: &mut Formatter) -> fmt::Result {
+        let is_quiet = self.chosen.is_empty() && self.code.is_empty() && self.keys.is_empty();
+        if !is_quiet {
+            writeln!(out, "LOOK AT THIS. The plan says to copy it as it is:")?;
+            write_tables(out, &self.chosen)?;
+            for title in &self.code {
+                writeln!(out, "  {title}")?;
+            }
+            for (table, columns) in &self.keys {
+                let table = plain(&table.to_string());
+                writeln!(
+                    out,
+                    "  names of keys in JSON: {table}: {}",
+                    columns.join(", ")
+                )?;
+            }
+        }
+        let is_sure = self.doubts.is_empty() && self.unseen.is_empty();
+        if !is_sure {
+            writeln!(out, "IN DOUBT:")?;
+            for doubt in &self.doubts {
+                writeln!(out, "  {doubt}")?;
+            }
+            if !self.unseen.is_empty() {
+                let names = self.unseen.join(", ");
+                writeln!(out, "  not seen when the plan was made: {names}")?;
+            }
+        }
+        if !is_quiet || !is_sure {
+            writeln!(out)?;
+        }
+        Ok(())
+    }
+}
+
+fn write_tables(out: &mut Formatter, tables: &ByTable) -> fmt::Result {
+    for (table, columns) in tables {
+        writeln!(
+            out,
+            "  {}: {}",
+            plain(&table.to_string()),
+            columns.join(", ")
+        )?;
+    }
+    Ok(())
 }
 
 fn counted(count: usize, one: &str, more: &str) -> String {
@@ -59,9 +126,10 @@ fn counted(count: usize, one: &str, more: &str) -> String {
 
 impl Display for Report {
     fn fmt(&self, out: &mut Formatter) -> fmt::Result {
+        self.write_first(out)?;
         writeln!(
             out,
-            "{} in {}",
+            "Done: {} in {}",
             counted(
                 usize::try_from(self.rows).unwrap_or(usize::MAX),
                 "row",
@@ -69,6 +137,10 @@ impl Display for Report {
             ),
             counted(self.tables, "table", "tables"),
         )?;
+        if !self.counters.is_empty() {
+            writeln!(out, "Counters and what refers to them, copied:")?;
+            write_tables(out, &self.counters)?;
+        }
         let mut left_out = vec![];
         if self.comments > 0 {
             left_out.push(counted(self.comments, "comment", "comments"));
@@ -90,21 +162,18 @@ impl Display for Report {
                 .map(|table| format!("table {}", plain(&table.to_string()))),
         );
         left_out.extend(self.dropped_code.iter().cloned());
-        let mut kept = self.kept.clone();
+        let mut copied = self.plain_code.clone();
         if self.keeps_server {
-            kept.push("statements about the server".to_owned());
+            copied.push("statements about the server".to_owned());
         }
         for (title, names) in [
-            ("copied as it is", &kept),
-            ("left out", &left_out),
-            ("in the plan and not in the dump", &self.absent),
+            ("Code with at most short texts, copied", &copied),
+            ("Left out", &left_out),
+            ("In the plan and not in the dump", &self.absent),
         ] {
             if !names.is_empty() {
                 writeln!(out, "{title}: {}", names.join(", "))?;
             }
-        }
-        for note in &self.notes {
-            writeln!(out, "{note}")?;
         }
         Ok(())
     }

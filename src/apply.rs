@@ -543,6 +543,34 @@ mod tests {
         plan
     }
 
+    /// Every value that is masked, under many keys. The dates are the ones
+    /// with so few choices that chance would keep one now and then.
+    #[test]
+    fn no_real_date_is_left_under_any_key() {
+        for dump in DUMPS {
+            let undecided = crate::survey::Undecided::Mask;
+            let survey = crate::survey::survey(dump, undecided).unwrap();
+            let plan = Plan::parse(&survey.toml).unwrap();
+            for number in 0..500_u32 {
+                let mut out = vec![];
+                apply(
+                    dump,
+                    &plan,
+                    &Key::derived_from(&number.to_le_bytes()),
+                    &mut out,
+                )
+                .unwrap();
+                for real in [&b"'1977-07-07"[..], b"'1980-12-31"] {
+                    let found = memchr::memmem::find(&out, real);
+                    let line = found.map(|at| {
+                        String::from_utf8_lossy(&out[at.saturating_sub(150)..at + 60]).into_owned()
+                    });
+                    assert_eq!(line, None, "{number}");
+                }
+            }
+        }
+    }
+
     proptest! {
         /// Whatever happens to a dump, it is copied exactly or refused.
         #[test]

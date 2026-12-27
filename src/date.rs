@@ -362,4 +362,15 @@ mod tests {
         assert_eq!(shift_number(0, 100, &scope()), 0);
         assert!(shift_number(-5, i64::from(i32::MAX), &scope()) < 0);
     }
+
+    #[test]
+    fn no_date_stays_under_any_key() {
+        for number in 0..5000_u32 {
+            let scope = Key::derived_from(&number.to_le_bytes()).scope("date");
+            for date in ["1977-07-07", "2024-02-29 11:12:13"] {
+                let moved = shift(date, Range::Any, &scope).unwrap();
+                assert_ne!(moved[..10], date[..10], "{number}");
+            }
+        }
+    }
 }

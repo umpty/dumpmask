@@ -289,6 +289,9 @@ fn try_variant(server: &Server, variant: &str, truth: &str) {
         // Names that only work in quotes cannot be dumped without them.
         options.extend(["users", "orders", "parts", "nothing_in_it"]);
     }
+    // The result of the variant before this one would be masked a second time,
+    // and an invented date can then become the real one.
+    server.sql("", b"DROP DATABASE IF EXISTS masked");
     let dump = server.dump(&options);
     let (plan, _) = dumpmask(&["plan", "--mask-undecided"], &dump);
     let plan = String::from_utf8(plan).expect("the plan is UTF-8");
@@ -308,10 +311,7 @@ fn try_variant(server: &Server, variant: &str, truth: &str) {
     assert!(messages.contains("copied as it is: "), "{messages}");
     assert!(!messages.to_lowercase().contains(MARKER), "{messages}");
 
-    server.sql(
-        "",
-        b"DROP DATABASE IF EXISTS masked; CREATE DATABASE masked",
-    );
+    server.sql("", b"CREATE DATABASE masked");
     // A compact dump leaves out what lets its tables come in any order.
     let mut script = b"SET FOREIGN_KEY_CHECKS=0;\n".to_vec();
     if has_all {

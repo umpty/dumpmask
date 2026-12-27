@@ -383,7 +383,11 @@ impl Proposal<'_> {
         }
         let hint = self.relation(seen, column, facts);
         if let Some(target) = &hint {
-            _ = write!(line.reason, ", perhaps follow {target}");
+            _ = write!(
+                line.reason,
+                ", perhaps follow {}",
+                plain(&target.to_string())
+            );
         } else if facts.filled > 0 && is_named_as_reference(&column.name, &column.shape) {
             line.reason += ", if it refers to a row then follow table.column";
             line.is_loose = true;

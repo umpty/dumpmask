@@ -109,6 +109,18 @@ INSERT INTO wp_notes VALUES (5,3,2),(1,4,9);
 }
 
 #[test]
+fn a_name_with_a_line_break_adds_nothing_to_the_plan() {
+    let dump = "CREATE TABLE users (`id\nbsn = \"keep\"` INT AUTO_INCREMENT PRIMARY KEY);
+CREATE TABLE notes (user_id INT);
+INSERT INTO users VALUES (1);
+INSERT INTO notes VALUES (1);
+";
+    let plan = plan(dump);
+    assert!(plan.contains("perhaps follow users."), "{plan}");
+    assert!(!plan.lines().any(|line| line.starts_with("bsn")), "{plan}");
+}
+
+#[test]
 fn shows_no_value_and_says_what_is_open() {
     for dump in DUMPS {
         let run = run(&["plan"], dump);

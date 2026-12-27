@@ -309,11 +309,21 @@ pub(crate) fn is_json(value: &[u8]) -> bool {
     if value[1..value.len() - 1].trim_ascii().is_empty() {
         return false;
     }
-    serde_json::from_slice::<serde::de::IgnoredAny>(value).is_ok()
+    match serde_json::from_slice::<serde::de::IgnoredAny>(value) {
+        Ok(_) => true,
+        // Too deep to read is no reason to call it harmless.
+        Err(error) => error.to_string().starts_with("recursion limit"),
+    }
 }
 
-/// Whether the value starts as serialized PHP does.
+/// Whether the value starts as serialized PHP does, or as a session of PHP,
+/// which has a name and a bar in front.
 pub(crate) fn is_php(value: &[u8]) -> bool {
+    let bar = value.iter().position(|byte| *byte == b'|');
+    is_serialized(value) || bar.is_some_and(|bar| is_serialized(&value[bar + 1..]))
+}
+
+fn is_serialized(value: &[u8]) -> bool {
     let value = value.trim_ascii_start();
     let (Some(kind), Some(b':')) = (value.first(), value.get(1)) else {
         return false;
@@ -380,6 +390,8 @@ mod tests {
             ("{\"a\": [1]}", Finding::Json),
             ("a:1:{s:5:\"email\";s:1:\"x\";}", Finding::Php),
             ("O:8:\"stdClass\":0:{}", Finding::Php),
+            ("user|a:1:{i:0;s:3:\"Jan\";}", Finding::Php),
+            (&("[".repeat(300) + &"]".repeat(300)), Finding::Json),
             ("a\u{0}b", Finding::Binary),
             ("eyJlbWFpbCI6ImpAZG9lLm5sIn0=", Finding::Json),
         ] {

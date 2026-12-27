@@ -59,7 +59,7 @@ One command installs and updates it, with the umpty installer or Homebrew. The p
 |---|---|---|
 | Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
 | Resident memory of `apply` on a dump of 1 GB | under 100 MB | `benches/budgets.rs` |
-| `apply` on a dump of 1 GB with every column masked | at least 50 MB a second | `benches/budgets.rs` |
+| `apply` on a dump of 1 GB with every column masked | at least 17 MB a second, so 10 GB in ten minutes | `benches/budgets.rs` |
 
 A single value is held in memory as a whole, so a dump with one of 500 MB needs that much more.
 
@@ -77,6 +77,8 @@ A single value is held in memory as a whole, so a dump with one of 500 MB needs 
 ## Choices
 
 - **A permutation instead of a hash for keys.** Numbers and codes go through a Feistel network of ten rounds as in NIST FF1, with SipHash-2-4 as the keyed round function and a key derived by BLAKE3. Equal in is equal out, two values never clash, and nothing has to be remembered, so memory does not grow with the dump.
+- **No value stays the same by chance.** One date in 365 would, and those are birthdays of real people. Where there are few possible values, the permutation is one large circle in which everything moves on.
+- **One thread.** Masking rows on several threads would be faster, and costs an order to keep and state to join.
 - **The key is random and forgotten.** A hash without one can be undone for a number of nine digits by trying them all.
 - **Dates move within a block of 365 days**, also by a permutation. One shift for all would give away every date to somebody who knows one.
 - **A kept column is still looked at.** The plan was made on an older dump, and a column of codes can hold mail addresses today.

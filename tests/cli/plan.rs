@@ -68,7 +68,7 @@ fn follows_references_to_the_column_at_their_end() {
     let dump = "CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY);
 CREATE TABLE b (id INT PRIMARY KEY, CONSTRAINT x FOREIGN KEY (id) REFERENCES a (id));
 CREATE TABLE c (id INT, z INT, CONSTRAINT y FOREIGN KEY (id) REFERENCES b (ID), \
-CONSTRAINT z FOREIGN KEY (z) REFERENCES elsewhere (id));
+CONSTRAINT z FOREIGN KEY (z) REFERENCES elsewhere (id), CONSTRAINT q FOREIGN KEY (z) REFERENCES a (gone));
 INSERT INTO c VALUES (1,2);
 ";
     let plan = plan(dump);

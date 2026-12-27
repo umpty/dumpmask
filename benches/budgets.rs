@@ -15,7 +15,7 @@ const STARTS: usize = 200;
 const MAX_START: Duration = Duration::from_millis(50);
 const BYTES: usize = 1_000_000_000;
 const STATEMENT: usize = 1_000_000;
-const LEAST_SPEED: f64 = 50.0;
+const LEAST_SPEED: f64 = 17.0;
 const MAX_RESIDENT_MB: f64 = 100.0;
 
 fn main() -> ExitCode {

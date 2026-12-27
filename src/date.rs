@@ -268,12 +268,11 @@ mod tests {
     #[test]
     fn moves_every_day_to_another_place_of_its_own() {
         let mut seen = HashSet::new();
-        let mut same = 0;
         for days in 0..4000 {
             let (year, month, day) = civil_from_days(days);
             let date = format!("{year:04}-{month:02}-{day:02}");
             let moved = shift(&date, Range::Any, &scope()).unwrap();
-            same += usize::from(moved == date);
+            assert_ne!(moved, date);
             let (year, month, day) = (&moved[..4], &moved[5..7], &moved[8..]);
             let place = days_from_civil(
                 year.parse().unwrap(),
@@ -283,7 +282,6 @@ mod tests {
             assert!((place - days).abs() < BLOCK, "{date} {moved}");
             assert!(seen.insert(moved));
         }
-        assert!(same < 40, "{same}");
     }
 
     #[test]

@@ -212,7 +212,12 @@ fn roots(tables: &[Seen]) -> HashMap<ColumnName, ColumnName> {
             let Some(target_table) = known(true).or_else(|| known(false)) else {
                 continue;
             };
-            for (column, target) in reference.columns.iter().zip(&reference.targets) {
+            let has = |target: &String| {
+                let mut tables = tables.iter().map(|other| &other.table);
+                tables.any(|table| table.name == *target_table && table.column(target).is_some())
+            };
+            let pairs = reference.columns.iter().zip(&reference.targets);
+            for (column, target) in pairs.filter(|(_, target)| has(target)) {
                 let child = find(&parents, &seen.table.name.column(column).folded());
                 let parent = find(&parents, &target_table.column(target).folded());
                 if child != parent {

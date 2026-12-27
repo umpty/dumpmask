@@ -15,6 +15,8 @@ const DIGITS_PER_HALF: usize = 3;
 const SMALL_RADIX: u32 = 36;
 const SMALL_DIGITS_PER_HALF: usize = 6;
 const BLOCK: usize = 64;
+/// Fewer bytes than this are few enough to try them all.
+const SHORTEST_BLOCK: usize = 4;
 /// Four bytes are evenly spread over the few choices that there are here.
 const DRAW: usize = 4;
 
@@ -50,10 +52,9 @@ impl Scope {
         Dice::new(hasher.finalize_xof())
     }
 
-    /// Replaces digits, each below its own radix of at most 65,536, by others. For one context
-    /// no two inputs have the same output. This is a Feistel network as in
-    /// FF1, with `SipHash` as its round function: a keyed hash made for short
-    /// inputs.
+    /// Replaces digits, each below its own radix of at most 65,536, by others.
+    /// For one context no two inputs have the same output. Where there are so
+    /// few inputs that one could stay the same by chance, none does.
     pub(crate) fn permute(&self, digits: &mut [u32], radix: &[u32], context: &[u8]) {
         assert_eq!(digits.len(), radix.len());
         if let ([digit], [radix]) = (&mut *digits, radix) {
@@ -61,53 +62,37 @@ impl Scope {
             return;
         }
         let start = self.short_round(context);
-        let half = digits.len() / 2;
-        let (left_radix, right_radix) = radix.split_at(half);
-        for round in 0..ROUNDS {
-            let (left, right) = digits.split_at_mut(half);
-            let (target, target_radix, other) = if round % 2 == 0 {
-                (left, left_radix, right)
-            } else {
-                (right, right_radix, left)
-            };
-            let mut hasher = start;
-            hasher.write_u64(u64::from(round));
-            for digits in other.chunks(3) {
-                let packed = digits
-                    .iter()
-                    .fold(1, |packed, digit| packed << 16 | u64::from(*digit));
-                hasher.write_u64(packed);
+        let inputs = radix
+            .iter()
+            .try_fold(1_u32, |inputs, radix| inputs.checked_mul(*radix));
+        if inputs.is_some() {
+            // The network puts all inputs in some order. Going back to the
+            // place in it, one step on, and forth again makes one large circle.
+            for round in (0..ROUNDS).rev() {
+                turn(digits, radix, start, round, Direction::Back);
             }
-            let is_small = target_radix.iter().all(|radix| *radix <= SMALL_RADIX);
-            let per_half = if is_small {
-                SMALL_DIGITS_PER_HALF
-            } else {
-                DIGITS_PER_HALF
-            };
-            let parts = target
-                .chunks_mut(per_half * 2)
-                .zip(target_radix.chunks(per_half * 2));
-            for (part, (target, radix)) in parts.enumerate() {
-                let mut hasher = hasher;
-                hasher.write_u64(part as u64);
-                let hash = hasher.finish128();
-                let halves = target.chunks_mut(per_half).zip(radix.chunks(per_half));
-                for ((target, radix), mut rest) in halves.zip([hash.h1, hash.h2]) {
-                    for (digit, radix) in target.iter_mut().zip(radix) {
-                        let radix = u64::from(*radix);
-                        let moved = (u64::from(*digit) + rest % radix) % radix;
-                        *digit = u32::try_from(moved).unwrap_or(0);
-                        rest /= radix;
-                    }
+            for (digit, radix) in digits.iter_mut().zip(radix) {
+                *digit = (*digit + 1) % radix;
+                if *digit != 0 {
+                    break;
                 }
             }
+        }
+        for round in 0..ROUNDS {
+            turn(digits, radix, start, round, Direction::Forth);
         }
     }
 
     /// The same for whole bytes.
     pub(crate) fn permute_bytes(&self, bytes: &mut [u8]) {
-        if let [byte] = bytes {
-            *byte = self.shuffled(u32::from(*byte), 256, b"byte").to_le_bytes()[0];
+        if bytes.len() < SHORTEST_BLOCK {
+            let mut digits: Vec<u32> = bytes.iter().copied().map(u32::from).collect();
+            if !digits.is_empty() {
+                self.permute(&mut digits, &vec![256; bytes.len()], b"bytes");
+            }
+            for (byte, digit) in bytes.iter_mut().zip(digits) {
+                *byte = digit.to_le_bytes()[0];
+            }
             return;
         }
         let half = bytes.len() / 2;
@@ -147,12 +132,13 @@ impl Scope {
         hasher
     }
 
-    /// The place of a digit after a shuffle of all digits below the radix.
+    /// The place of a digit after a shuffle of all digits below the radix that
+    /// leaves none in its place, by the algorithm of Sattolo.
     fn shuffled(&self, digit: u32, radix: u32, context: &[u8]) -> u32 {
         let mut dice = Dice::new(self.round(ROUNDS, context).finalize_xof());
         let mut place = digit;
         for last in (1..radix).rev() {
-            let other = dice.below(last + 1);
+            let other = dice.below(last);
             if place == last {
                 place = other;
             } else if place == other {
@@ -160,6 +146,59 @@ impl Scope {
             }
         }
         place
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Forth,
+    Back,
+}
+
+/// One round of a Feistel network as in FF1, with `SipHash` as its round
+/// function: a keyed hash made for short inputs.
+fn turn(digits: &mut [u32], radix: &[u32], start: SipHasher24, round: u8, direction: Direction) {
+    let half = digits.len() / 2;
+    let (left, right) = digits.split_at_mut(half);
+    let (left_radix, right_radix) = radix.split_at(half);
+    let (target, target_radix, other) = if round.is_multiple_of(2) {
+        (left, left_radix, right)
+    } else {
+        (right, right_radix, left)
+    };
+    let mut hasher = start;
+    hasher.write_u64(u64::from(round));
+    for digits in other.chunks(3) {
+        let packed = digits
+            .iter()
+            .fold(1, |packed, digit| packed << 16 | u64::from(*digit));
+        hasher.write_u64(packed);
+    }
+    let is_small = target_radix.iter().all(|radix| *radix <= SMALL_RADIX);
+    let per_half = if is_small {
+        SMALL_DIGITS_PER_HALF
+    } else {
+        DIGITS_PER_HALF
+    };
+    let parts = target
+        .chunks_mut(per_half * 2)
+        .zip(target_radix.chunks(per_half * 2));
+    for (part, (target, radix)) in parts.enumerate() {
+        let mut hasher = hasher;
+        hasher.write_u64(part as u64);
+        let hash = hasher.finish128();
+        let halves = target.chunks_mut(per_half).zip(radix.chunks(per_half));
+        for ((target, radix), mut rest) in halves.zip([hash.h1, hash.h2]) {
+            for (digit, radix) in target.iter_mut().zip(radix) {
+                let radix = u64::from(*radix);
+                let step = match direction {
+                    Direction::Forth => rest % radix,
+                    Direction::Back => radix - rest % radix,
+                };
+                *digit = u32::try_from((u64::from(*digit) + step) % radix).unwrap_or(0);
+                rest /= radix;
+            }
+        }
     }
 }
 
@@ -213,7 +252,6 @@ mod tests {
         for radix in [&[7][..], &[10, 10], &[9, 10, 26], &[3, 4, 5, 6]] {
             let count: u32 = radix.iter().product();
             let mut seen = HashSet::new();
-            let mut moved = 0;
             for number in 0..count {
                 let mut rest = number;
                 let mut digits: Vec<u32> = radix
@@ -227,11 +265,10 @@ mod tests {
                 let before = digits.clone();
                 scope().permute(&mut digits, radix, b"");
                 assert!(digits.iter().zip(radix).all(|(digit, radix)| digit < radix));
-                moved += u32::from(digits != before);
+                assert_ne!(digits, before);
                 seen.insert(digits);
             }
             assert_eq!(seen.len(), count as usize);
-            assert!(moved * 2 > count, "{moved} of {count}");
         }
     }
 
@@ -241,6 +278,7 @@ mod tests {
             .map(|byte| {
                 let mut bytes = vec![byte];
                 scope().permute_bytes(&mut bytes);
+                assert_ne!(bytes, [byte]);
                 bytes
             })
             .collect();

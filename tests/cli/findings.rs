@@ -262,3 +262,44 @@ fn writes_nothing_when_it_stops_halfway() {
         run.err
     );
 }
+
+#[test]
+fn code_does_not_outlive_what_it_needs() {
+    let dump = "CREATE TABLE t (id INT, v INT);
+CREATE VIEW v AS SELECT 'a longer text' AS `x`;
+CREATE VIEW w AS SELECT `v`.`x` AS `id` FROM `v`;
+CREATE VIEW z AS SELECT `w`.`id` AS `v` FROM `w`;
+CREATE VIEW y AS SELECT `t`.`v` AS `v` FROM `t`;
+CREATE FUNCTION f(a INT) RETURNS INT RETURN length('a longer text');
+CREATE VIEW g AS SELECT `f`(`t`.`id`) AS `x` FROM `t`;
+CREATE TRIGGER r BEFORE INSERT ON `t` FOR EACH ROW SET NEW.id = 1;
+";
+    let plan = plan_with(dump, &["--mask-undecided"]);
+    for title in ["view v", "view w", "view z", "function f", "view g"] {
+        assert!(
+            plan.contains(&format!("\"{title}\" = \"drop\"")),
+            "{title}: {plan}"
+        );
+    }
+    for title in ["view y", "trigger r"] {
+        assert!(
+            plan.contains(&format!("\"{title}\" = \"keep\"")),
+            "{title}: {plan}"
+        );
+    }
+    assert_eq!(apply_file(&plan, dump).code, Some(0));
+    let kept = plan.replace("\"view w\" = \"drop\"", "\"view w\" = \"keep\"");
+    assert!(
+        apply_file(&kept, dump)
+            .err
+            .contains("view w needs v, which is left out")
+    );
+    let columns = plan.split("[tables.t]").next().unwrap();
+    let no_table = format!("{columns}[tables.t]\n\"*\" = \"drop\"\n");
+    let run = apply_file(&no_table, dump);
+    assert!(
+        run.err.contains("needs t, which is left out"),
+        "{}",
+        run.err
+    );
+}

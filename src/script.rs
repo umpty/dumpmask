@@ -187,6 +187,9 @@ pub(crate) struct Routine {
     pub(crate) database: Option<String>,
     pub(crate) definer: Option<Range<usize>>,
     pub(crate) content: Content,
+    /// What has to be there when it is made: the tables, views and functions
+    /// of a view, and the table of a trigger.
+    pub(crate) uses: Vec<TableName>,
     /// The whole statement after the account that defined it.
     pub(crate) range: Range<usize>,
 }
@@ -595,9 +598,14 @@ impl<R: Read> Script<R> {
                 let range = start..statement.raw.len();
                 return Ok(Meaning::Code(Routine {
                     title: format!("{kind} {name}"),
-                    database: name.database,
+                    database: name.database.clone(),
                     definer,
                     content: content(statement, &range),
+                    uses: match *kind {
+                        "view" => used_by_view(&cursor, name.database.as_deref()),
+                        "trigger" => table_of_trigger(cursor, name.database.as_deref())?,
+                        _ => vec![],
+                    },
                     range,
                 }));
             }
@@ -893,6 +901,52 @@ fn read_definer(cursor: &mut Cursor) -> Result<Range<usize>> {
         .iter()
         .find(|token| token.range.start == end && token.kind == Kind::Space);
     Ok(start..after.map_or(end, |token| token.range.end))
+}
+
+/// The tables, views and functions in a view. The server writes each column
+/// with its table in front.
+fn used_by_view(cursor: &Cursor, database: Option<&str>) -> Vec<TableName> {
+    let tokens = &cursor.tokens;
+    let bytes = |place: usize| cursor.statement.bytes(&tokens[place].range);
+    let mut uses = vec![];
+    for place in cursor.at..tokens.len() {
+        if tokens[place].kind != Kind::Name || bytes(place - 1).eq_ignore_ascii_case(b"as") {
+            continue;
+        }
+        let name =
+            |place: usize| String::from_utf8_lossy(&unquote(bytes(place), false)).into_owned();
+        let is_call = tokens
+            .get(place + 1)
+            .is_some_and(|token| token.kind == Kind::Symbol(b'('));
+        let has_owner = tokens[place - 1].kind == Kind::Symbol(b'.');
+        let owner = has_owner.then(|| name(place - 2));
+        let is_whole = match (&owner, database) {
+            (None, _) => true,
+            (Some(owner), Some(database)) => owner == database,
+            (Some(_), None) => is_call,
+        };
+        if is_whole {
+            let needed = TableName {
+                database: database.map(str::to_owned),
+                table: name(place),
+            };
+            if !uses.contains(&needed) {
+                uses.push(needed);
+            }
+        }
+    }
+    uses
+}
+
+/// The table in `CREATE TRIGGER name BEFORE INSERT ON table`.
+fn table_of_trigger(mut cursor: Cursor, database: Option<&str>) -> Result<Vec<TableName>> {
+    while !cursor.take("on") {
+        if cursor.is_done() {
+            return Err(cursor.unexpected());
+        }
+        cursor.at += 1;
+    }
+    Ok(vec![cursor.table_name(database)?])
 }
 
 /// Whether a view selects nothing but `1` or `NULL` under other names.

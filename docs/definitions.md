@@ -59,3 +59,5 @@ A place in the plan is `keep` or `drop`. The plan proposes
 - `DECIDE` for everything else.
 
 A plan also has a mark for everything that can be kept: the type of each column with its list and its default, and the text of each piece of code. When one of these is not the same any more, `apply` stops. The marks are made with a random salt and are too short to find the text with.
+
+A view that needs a view, a function or a table that is left out is left out too, and so is a trigger of such a table. `apply` refuses to keep one, because it could not be made again.

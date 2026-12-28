@@ -193,6 +193,20 @@ impl<W: Write> Applier<'_, W> {
                 )));
             }
         };
+        for used in &routine.uses {
+            let about = [
+                About::Table(used.clone()),
+                About::Code(format!("view {used}")),
+                About::Code(format!("function {used}")),
+            ];
+            if about.iter().any(|about| self.drops(about)) {
+                return Err(statement.error(format!(
+                    "{} needs {}, which is left out: drop it as well",
+                    plain(&routine.title),
+                    plain(&used.to_string())
+                )));
+            }
+        }
         let mut edits = Edits::new();
         if let Some(definer) = &routine.definer
             && !self.plan.keeps_definers

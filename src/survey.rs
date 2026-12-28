@@ -67,6 +67,7 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
         tables: vec![],
         places: HashMap::new(),
         code: vec![],
+        uses: vec![],
         server: BTreeMap::new(),
         undefined: BTreeSet::new(),
     };
@@ -90,6 +91,7 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
             "the dump defines no table: make it without --no-create-info".to_owned(),
         ));
     }
+    reader.leave_out_users(undecided);
     let proposal = Proposal {
         roots: roots(&reader.tables),
         tables: &reader.tables,
@@ -108,6 +110,8 @@ struct Reader {
     tables: Vec<Seen>,
     places: HashMap<TableName, usize>,
     code: Vec<Part>,
+    /// The code that needs something else to be there.
+    uses: Vec<(String, Vec<TableName>)>,
     server: BTreeMap<Server, usize>,
     /// Tables with rows and without a definition.
     undefined: BTreeSet<TableName>,
@@ -158,10 +162,39 @@ impl Reader {
                 Content::Text => (DECIDE, "holds text or comments: keep or drop"),
             }
         };
+        self.uses
+            .push((routine.title.clone(), routine.uses.clone()));
         add_code(
             &mut self.code,
             (routine.title.clone(), decision, reason.to_owned()),
         );
+    }
+
+    /// Leaves out what needs something that is left out.
+    fn leave_out_users(&mut self, undecided: Undecided) {
+        loop {
+            let is_out = |used: &TableName| {
+                let titles = [format!("view {used}"), format!("function {used}")];
+                self.code.iter().any(|(title, decision, _)| {
+                    titles.contains(title)
+                        && (*decision == "drop"
+                            || (*decision == DECIDE && undecided == Undecided::Mask))
+                })
+            };
+            let found = self.uses.iter().find_map(|(title, uses)| {
+                let used = uses.iter().find(|used| is_out(used))?;
+                let place = self
+                    .code
+                    .iter()
+                    .position(|(known, decision, _)| known == title && *decision != "drop")?;
+                Some((place, used.to_string()))
+            });
+            let Some((place, used)) = found else {
+                return;
+            };
+            self.code[place].1 = "drop";
+            self.code[place].2 = format!("needs {}, which is left out", plain(&used));
+        }
     }
 
     fn rows<R: Read>(

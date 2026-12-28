@@ -85,6 +85,7 @@ INSERT INTO years VALUES ('2023-12-31'), ('2024-12-31');
 CREATE TABLE logins (login VARCHAR(40), small VARCHAR(40) AS (LOWER(login)) STORED, UNIQUE KEY small (small));
 INSERT INTO logins VALUES ('Jan', DEFAULT), ('Piet', DEFAULT), ('José', DEFAULT), ('張', DEFAULT);
 CREATE VIEW marked AS SELECT id, 'QQMARK' AS mark FROM users WHERE email <> 'qqmark@corp.nl';
+CREATE VIEW second AS SELECT id, mark FROM marked;
 CREATE VIEW plain AS SELECT o.id, u.full_name FROM orders o JOIN users u ON u.id = o.user_id;
 DELIMITER ;;
 CREATE TRIGGER marked BEFORE INSERT ON orders FOR EACH ROW BEGIN SET NEW.note = CONCAT(NEW.note, 'QQMARK'); END;;

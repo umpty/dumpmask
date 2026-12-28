@@ -21,7 +21,7 @@ const FEWER_BYTES: usize = 200_000_000;
 const ROUNDS: usize = 3;
 /// How much more processor time than the fixed job on the same dump. Machines
 /// differ by a factor of two in speed, and by little in this.
-const MOST_WORK: f64 = 1000.0;
+const MOST_WORK: f64 = 22.0;
 /// Below this in megabytes a second something is wrong on any machine.
 const LEAST_SPEED: f64 = 10.0;
 /// The fixed job hashes pieces as short as values, because processors differ

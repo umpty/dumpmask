@@ -59,10 +59,10 @@ One command installs and updates it, with the umpty installer or Homebrew. The p
 |---|---|---|
 | Start, 99th percentile of 200 runs of `--version` | under 50 ms | `benches/budgets.rs` |
 | Resident memory of `apply` on a dump of 1 GB | under 100 MB | `benches/budgets.rs` |
-| Work of `apply` with every column masked | at most WORK times the processor time of a fixed job on the same dump, best of three | `benches/budgets.rs` |
+| Work of `apply` with every column masked | at most 22 times the processor time of a fixed job on the same dump, best of three | `benches/budgets.rs` |
 | Speed of `apply` with every column masked | at least 10 MB for each second of processor time, on any machine | `benches/budgets.rs` |
 
-Workers of GitHub differ by a factor of two in speed, so the first of these two notices a change in the code and the second a collapse. The fixed job hashes the dump in pieces as short as values and counts its quotes. A single value is held in memory as a whole, so a dump with one of 500 MB needs that much more.
+Three workers of GitHub and one Mac needed 14 to 18 times. Workers differ by a factor of two in speed, so the first of these two notices a change in the code and the second a collapse. The fixed job hashes the dump in pieces as short as values and counts its quotes. A single value is held in memory as a whole, so a dump with one of 500 MB needs that much more.
 
 ## Entry points
 

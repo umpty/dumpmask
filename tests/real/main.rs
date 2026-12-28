@@ -121,6 +121,7 @@ impl Server {
     fn sql(&self, database: &str, script: &[u8]) -> String {
         let mut arguments = vec![
             "--default-character-set=utf8mb4",
+            "--comments",
             "--batch",
             "--skip-column-names",
         ];
@@ -191,7 +192,8 @@ fn keeping_all(plan: &str) -> String {
     let (decisions, seen) = plan
         .split_once("[seen]")
         .expect("the plan says what it saw");
-    for line in decisions.lines() {
+    let decisions = decisions.split("\n# How the server").next();
+    for line in decisions.unwrap_or_default().lines() {
         if let Some(rest) = line.strip_prefix("[tables.") {
             // JSON by path is written again, so the column is kept as a whole.
             let header = rest.split(" # ").next().unwrap_or(rest);
@@ -289,6 +291,8 @@ fn nothing_real_comes_through_and_every_relation_holds() {
         try_variant(&server, variant, &truth);
     }
     try_kept_code(&server);
+    try_joins(&server);
+    try_hidden_text(&server, is_mariadb);
     try_collations(&server, is_mariadb);
 }
 
@@ -316,7 +320,9 @@ fn try_variant(server: &Server, variant: &str, truth: &str) {
     // Nothing but its owner can tell to whom a friend refers.
     let target = if has_all { "shop.users.id" } else { "users.id" };
     let follow = format!("friend_id = \"follow {target}\"");
-    let plan = plan.replace("friend_id = \"number\"", &follow);
+    let plan = plan
+        .replace("friend_id = \"number\"", &follow)
+        .replace("friend_id = \"number or same\"", &follow);
     assert!(plan.contains(&follow), "{plan}");
     assert!(!plan.to_lowercase().contains(MARKER), "{variant}: {plan}");
 
@@ -376,7 +382,7 @@ fn try_kept_code(server: &Server) {
         .map(|line| {
             let (_, reason) = line.split_once(" # ").unwrap_or_default();
             let decision = match reason.split([',', ' ']).next().unwrap_or_default() {
-                "holds" => "keep email",
+                "holds" | "can" => "keep email",
                 "int" | "bigint" | "decimal" => "number",
                 "char" | "varchar" | "binary" => "code",
                 "date" => "date",
@@ -397,6 +403,95 @@ fn try_kept_code(server: &Server) {
         b"SELECT COUNT(*) FROM plain; SELECT mark FROM marked LIMIT 1; SELECT plain(1); CALL marked(); CALL slashes();",
     );
     assert_eq!(kept, "5\nQQMARK\n2\nQQMARK; it's\nQQMARK\\\\\n");
+}
+
+/// Names that people typed, with and without accents, in two character sets.
+fn try_joins(server: &Server) {
+    const QUESTIONS: &[u8] = b"SELECT COUNT(*) FROM users u JOIN orders o ON u.town = o.town;
+SELECT COUNT(*) FROM users u JOIN orders o ON u.city = o.city;
+SELECT COUNT(DISTINCT town), COUNT(DISTINCT city) FROM users;
+SELECT COUNT(DISTINCT town), COUNT(DISTINCT city) FROM towns;";
+    server.sql("", include_bytes!("joins.sql"));
+    let truth = server.sql("joins", QUESTIONS);
+    let dump = server.dump(&["joins"]);
+    let (plan, _) = dumpmask(&["plan", "--mask-undecided"], &dump);
+    let plan = String::from_utf8(plan).expect("the plan is UTF-8");
+    assert_eq!(plan.matches("= \"follow ").count(), 4, "{plan}");
+    for _ in 0..3 {
+        let (safe, messages) = apply(&plan, &dump);
+        assert!(!messages.contains("accent"), "{messages}");
+        server.sql(
+            "",
+            b"DROP DATABASE IF EXISTS masked; CREATE DATABASE masked",
+        );
+        server.sql("masked", &safe);
+        assert_eq!(server.sql("masked", QUESTIONS), truth, "{plan}");
+    }
+    server.sql("", b"DROP DATABASE joins");
+}
+
+/// Text in code that is no text to this server, and in other places that only
+/// some servers have. Each of these may be refused.
+fn try_hidden_text(server: &Server, is_mariadb: bool) {
+    const CODE: &[&str] = &[
+        "CREATE PROCEDURE a() BEGIN SELECT 1 /*M!100000 QQMARK owes money */; END",
+        "CREATE PROCEDURE b() BEGIN SELECT 1 /*!99999 QQMARK owes money */; END",
+        "CREATE FUNCTION c(a INT) RETURNS INT DETERMINISTIC NO SQL LANGUAGE JAVASCRIPT AS $$\n// QQMARK's;; note\nreturn a $$",
+        "CREATE LIBRARY d COMMENT 'QQMARK' LANGUAGE JAVASCRIPT AS $x$ // QQMARK\nexport function f(n) { return n } $x$",
+        "CREATE FUNCTION e(a INT) RETURNS INT LANGUAGE JAVASCRIPT USING (d AS f) AS $$ return a // QQMARK $$",
+        "CREATE SEQUENCE f COMMENT='QQMARK'",
+        "ALTER DATABASE hidden COMMENT 'QQMARK'",
+        "CREATE VIEW g AS SELECT a /*M!100000 QQMARK owes money */ FROM t",
+        "CREATE VIEW l AS SELECT a /* QQMARK owes money */ + 1 FROM t",
+        "CREATE VIEW h (`one`) AS SELECT b FROM t WITH CHECK OPTION",
+        "CREATE EVENT i ON SCHEDULE EVERY 1 YEAR DO SELECT 1 /*M!100000 QQMARK */",
+        "CREATE TRIGGER j BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1 /*M!100000 QQMARK */",
+        "CREATE PACKAGE k COMMENT 'QQMARK' AS FUNCTION f RETURN INT; END",
+    ];
+    server.sql(
+        "",
+        b"CREATE DATABASE hidden; CREATE TABLE hidden.t (a INT, b INT)",
+    );
+    let mut count = 0;
+    for code in CODE {
+        let mode = if code.contains("PACKAGE") {
+            "ORACLE"
+        } else {
+            ""
+        };
+        let script = format!("SET sql_mode='{mode}';\nDELIMITER //\n{code}//\n");
+        let arguments = ["--default-character-set=utf8mb4", "--comments", "hidden"];
+        let output = server.run(server.client, &arguments, script.as_bytes());
+        count += usize::from(output.status.success());
+    }
+    println!("{count} of {} pieces of code", CODE.len());
+    assert!(count >= 4);
+    let mut options = vec!["--routines", "--events", "--triggers"];
+    options.extend(["--databases", "hidden"]);
+    let dump = server.dump(&options);
+    assert!(String::from_utf8_lossy(&dump).contains("QQMARK"));
+    assert_eq!(
+        is_mariadb,
+        String::from_utf8_lossy(&dump).contains("CREATE SEQUENCE")
+    );
+    let (plan, _) = dumpmask(&["plan", "--mask-undecided"], &dump);
+    let plan = String::from_utf8(plan).expect("the plan is UTF-8");
+    assert!(!plan.contains("QQMARK"), "{plan}");
+    let (safe, _) = apply(&plan, &dump);
+    let safe = String::from_utf8_lossy(&safe).into_owned();
+    let line = safe.lines().find(|line| line.contains("QQMARK"));
+    assert_eq!(line, None, "{plan}");
+    server.sql("", b"DROP DATABASE hidden");
+    server.sql("", safe.as_bytes());
+    // Kept on purpose, all of it loads again.
+    let kept = plan
+        .replace("= \"drop\" # ", "= \"keep\" # ")
+        .replace("server = \"keep\"", "server = \"drop\"");
+    let (safe, messages) = apply(&kept, &dump);
+    assert!(messages.starts_with("LOOK AT THIS"), "{messages}");
+    server.sql("", b"DROP DATABASE hidden");
+    server.sql("", &safe);
+    server.sql("", b"DROP DATABASE hidden");
 }
 
 /// The collations that nearly everybody uses, by the end of their names.
@@ -487,6 +582,34 @@ fn short_words(script: &mut String, numbers: &mut Numbers) {
     }
 }
 
+fn place_of_words(table: &str) -> Option<usize> {
+    table.strip_prefix('s')?.parse().ok()
+}
+
+/// Lets the login in each table with other spellings follow the one with the same
+/// collation. Those with every letter follow one with quite another collation,
+/// and no unique key may break.
+fn follow_by_collation(plan: &str) -> String {
+    let mut table = "";
+    let mut out = String::new();
+    for line in plan.lines() {
+        if let Some(name) = line.strip_prefix("[tables.") {
+            table = name.trim_end_matches(']');
+        }
+        if !line.starts_with("login = ") {
+            out.push_str(line);
+        } else if let Some(place) = table.strip_prefix('r') {
+            _ = write!(out, "login = \"follow t{place}.login\"");
+        } else if let Some(place @ 50..) = place_of_words(table) {
+            _ = write!(out, "login = \"follow s{}.login\"", place - 50);
+        } else {
+            out.push_str("login = \"text\"");
+        }
+        out.push('\n');
+    }
+    out
+}
+
 fn try_some_collations(server: &Server, collations: &[(&str, &str)], mut numbers: Numbers) {
     let ascii: Vec<char> = ('a'..='z')
         .chain('A'..='Z')
@@ -555,7 +678,7 @@ INSERT INTO r{place} SELECT LOWER(login), LOWER(mail) FROM t{place} WHERE id % 2
     let dump = server.dump(&["words"]);
     let (plan, _) = dumpmask(&["plan", "--mask-undecided"], &dump);
     let plan = String::from_utf8(plan).expect("the plan is UTF-8");
-    let plan = plan.replace("login = \"code\"", "login = \"text\"");
+    let plan = follow_by_collation(&plan);
     for _ in 0..2 {
         let (safe, _) = apply(&plan, &dump);
         // Without checks MariaDB does not say which key it is about.

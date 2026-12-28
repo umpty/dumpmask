@@ -1,14 +1,16 @@
 //! Turns one value into an invented one that fits its column.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::LazyLock;
 
 use crate::collation::Collation;
 use crate::date::{self, Range};
 use crate::decision::Mask;
 use crate::detect;
 use crate::json;
-use crate::secret::{Dice, Scope};
+use crate::secret::{Dice, Same, Scope};
 use crate::shape::Shape;
 use crate::value::Value;
 use crate::words;
@@ -19,6 +21,12 @@ const PHONE_START: &str = "+999";
 const PHONE_DIGITS: std::ops::RangeInclusive<usize> = 6..=11;
 /// Below this many letters two values soon become the same one.
 pub(crate) const SHORTEST_TAG: usize = 9;
+/// More values than this are not remembered. They take 10 MB.
+const MOST_SEEN: usize = 400_000;
+/// So many letters show whether some values differ by an accent only.
+const MOST_SPELLINGS: usize = 10_000;
+/// Among more capitals two patterns never become the same one by chance.
+const LONGEST_PATTERN: usize = 256;
 const HEXADECIMAL_LENGTHS: [usize; 3] = [32, 40, 64];
 
 /// What the values of a column have to do for others.
@@ -40,7 +48,11 @@ pub(crate) struct Masker {
     /// Short or shortened values that were invented, with what they were made
     /// of, both as hashes. They could clash by chance, and that would show here.
     seen: HashMap<u64, u64>,
+    same: Same,
     rows: u64,
+    /// The first different values, to notice when there are no more.
+    pub(crate) few: Few,
+    spellings: Spellings,
     /// The longest whole number that was replaced.
     pub(crate) most_digits: usize,
 }
@@ -53,6 +65,16 @@ impl Masker {
         collation: Collation,
         use_as: Use,
     ) -> Self {
+        let (mask, same) = mask.parts();
+        let is_seeded = matches!(
+            mask,
+            Mask::Text | Mask::Email | Mask::Name | Mask::FirstName | Mask::LastName
+        );
+        let spellings = if is_seeded && !use_as.is_linked && collation.ignores_spelling() {
+            Spellings::Counting(HashMap::new())
+        } else {
+            Spellings::Same
+        };
         Self {
             mask,
             shape,
@@ -60,7 +82,10 @@ impl Masker {
             collation,
             use_as,
             seen: HashMap::new(),
+            same,
             rows: 0,
+            few: Few::default(),
+            spellings,
             most_digits: 0,
         }
     }
@@ -99,6 +124,7 @@ impl Masker {
             (_, Value::Default) => return Ok(Value::Default),
             (_, Value::Null) | (Mask::Null, _) => return Ok(Value::Null),
             (Mask::Empty, _) => return Ok(self.empty(value)),
+            (Mask::Number | Mask::Code, _) => self.few.add(value.bytes()),
             _ => {}
         }
         match &self.shape {
@@ -123,13 +149,13 @@ impl Masker {
                     let moved = date::shift_number(number, limit, &self.scope);
                     return Ok(like(value, moved.to_string()));
                 }
-                if number == 0 {
+                if number == 0 && (is_negative || self.same == Same::Never) {
                     return Ok(value.clone());
                 }
                 self.most_digits = self.most_digits.max(digits.len());
                 Ok(like(
                     value,
-                    sign.to_owned() + &self.permute_number(digits, number, limit),
+                    sign.to_owned() + &self.permute_number(digits, number, limit, is_negative),
                 ))
             }
             Shape::Decimal => self.decimal(value, None),
@@ -178,10 +204,15 @@ impl Masker {
     /// The default of a column, which is a value like any other. A random one
     /// says nothing about anybody and stays.
     pub(crate) fn apply_default(&mut self, value: &Value) -> Result<Value, &'static str> {
-        if self.mask == Mask::Random {
-            return Ok(value.clone());
+        match (&self.shape, value) {
+            (Shape::Integer { .. }, Value::Number(_) | Value::Text(_))
+                if self.mask == Mask::Random && !matches!(value.bytes(), b"0" | b"1") =>
+            {
+                Ok(like(value, "0".to_owned()))
+            }
+            _ if self.mask == Mask::Random => Ok(value.clone()),
+            _ => self.apply(value),
         }
-        self.apply(value)
     }
 
     /// Chance that has nothing to do with the value.
@@ -232,10 +263,18 @@ impl Masker {
 
     /// Replaces a positive number by one with as many digits that is not
     /// above the limit, when the given one is not.
-    fn permute_number(&self, digits: &str, number: u64, limit: u64) -> String {
+    fn permute_number(&self, digits: &str, number: u64, limit: u64, is_negative: bool) -> String {
         let mut moved = digits.to_owned();
+        let same = self.same;
+        // A zero can only be told from other numbers when it never changes.
+        let has_zero = same == Same::ByChance && number < 10 && !is_negative;
         loop {
-            moved = permute_digits(&moved, Last::Any, &self.scope);
+            moved = if has_zero {
+                let (zeros, digit) = moved.split_at(moved.len() - 1);
+                zeros.to_owned() + &permute_all(digit, Last::Any, &self.scope)
+            } else {
+                permute_digits(&moved, Last::Any, &self.scope, same)
+            };
             if number > limit || moved.parse::<u64>().is_ok_and(|moved| moved <= limit) {
                 return moved;
             }
@@ -263,9 +302,20 @@ impl Masker {
         } else {
             Last::Any
         };
+        let same = if self.mask == Mask::Text {
+            Same::ByChance
+        } else {
+            self.same
+        };
+        let whole = mantissa.split('.').next().unwrap_or_default();
+        let has_zero = same == Same::ByChance && whole.len() == 1 && exponent.is_empty();
         let mut moved = mantissa.to_owned();
         loop {
-            moved = permute_digits(&moved, last, &self.scope);
+            moved = if has_zero {
+                permute_all(&moved, last, &self.scope)
+            } else {
+                permute_digits(&moved, last, &self.scope, same)
+            };
             let invented = moved.clone() + exponent;
             let fits = |number: f64| largest.is_none_or(|largest| number.abs() <= largest);
             if !fits(real) || invented.parse().is_ok_and(fits) {
@@ -318,6 +368,7 @@ impl Masker {
             Err(_) => value.iter().copied().map(char::from).collect(),
         };
         let spelled = self.spelled(&text, self.use_as.is_linked);
+        self.compare_spelling(&text, &spelled.seed);
         let mut dice = self.scope.dice(spelled.seed.as_bytes());
         Ok(match self.mask {
             Mask::Name | Mask::FirstName | Mask::LastName => loop {
@@ -333,7 +384,7 @@ impl Masker {
             },
             Mask::Email => {
                 let tag = words::tag(&mut dice, words::TAG_LENGTH);
-                let tag = self.capitals(tag, &spelled, value)?;
+                let tag = self.short_capitals(tag, &spelled, value)?;
                 self.with_spaces(tag + EMAIL_DOMAIN, &spelled)?
             }
             Mask::Phone => self.phone(&text, &mut dice),
@@ -350,11 +401,14 @@ impl Masker {
             },
             Mask::Iban | Mask::Number | Mask::Code => self.code(&text)?,
             _ => {
-                let tag = words::tag(&mut dice, words::TAG_LENGTH);
-                let mut invented = self.capitals(tag, &spelled, value)?;
-                let length = (text.chars().count() - spelled.spaces).min(self.room());
-                words::fill(&mut invented, length.max(words::TAG_LENGTH), &mut dice);
-                self.with_spaces(invented, &spelled)?
+                let mut invented = words::tag(&mut dice, words::TAG_LENGTH);
+                let length = text.chars().count() - spelled.spaces;
+                // As many letters as the real value has, so that each of its
+                // capitals has a place.
+                let spaces = length.saturating_sub(spelled.capitals.len());
+                let length = length.min(self.room()).max(words::TAG_LENGTH);
+                words::fill(&mut invented, length, spaces, &mut dice);
+                self.with_spaces(self.capitals(&invented, &spelled), &spelled)?
             }
         })
     }
@@ -394,42 +448,91 @@ impl Masker {
         spelled
     }
 
-    /// Writes capitals where the real value has them. So values that differ in
-    /// case only stay different where case counts, and equal where it does not.
-    fn capitals(
+    /// Notices when two values that the server calls equal come apart.
+    fn compare_spelling(&mut self, text: &str, seed: &str) {
+        let Spellings::Counting(known) = &self.spellings else {
+            return;
+        };
+        let is_full = known.len() >= MOST_SPELLINGS;
+        if is_full && text.is_ascii() {
+            return;
+        }
+        let plain = self.spelled(text, true).seed;
+        let next = match &mut self.spellings {
+            Spellings::Counting(_) if is_full => (plain != seed).then_some(Spellings::Unsure),
+            Spellings::Counting(known) => known
+                .insert(hash_of(plain.as_bytes()), hash_of(seed.as_bytes()))
+                .filter(|before| *before != hash_of(seed.as_bytes()))
+                .map(|_| Spellings::Apart),
+            _ => None,
+        };
+        if let Some(next) = next {
+            self.spellings = next;
+        }
+    }
+
+    /// Whether a value never stays what it is.
+    pub(crate) fn changes_all(&self) -> bool {
+        matches!(self.mask, Mask::Number | Mask::Code) && self.same == Same::Never
+    }
+
+    pub(crate) fn spellings(&self) -> &Spellings {
+        &self.spellings
+    }
+
+    /// Writes capitals where the real value has them, or in places that only
+    /// the key tells when one stands far into it. So values that differ in case
+    /// only stay different where case counts, and equal where it does not.
+    fn capitals(&self, text: &str, spelled: &Spelled) -> String {
+        let is_far = |capitals: &[bool]| {
+            let last = capitals.iter().rposition(|is_capital| *is_capital);
+            last.is_some_and(|last| last >= words::TAG_LENGTH)
+        };
+        let mut capitals = spelled.capitals.clone();
+        if is_far(&capitals) && capitals.len() <= LONGEST_PATTERN {
+            let mut digits: Vec<u32> = capitals.iter().copied().map(u32::from).collect();
+            let radix = vec![2; digits.len()];
+            loop {
+                self.scope.permute(&mut digits, &radix, b"capitals");
+                capitals = digits.iter().map(|digit| *digit == 1).collect();
+                if is_far(&capitals) {
+                    break;
+                }
+            }
+        } else if is_far(&capitals) {
+            capitals = self.pattern(spelled, capitals.len());
+        }
+        write_capitals(text, &capitals)
+    }
+
+    /// Capitals by chance, always the same for the same ones.
+    fn pattern(&self, spelled: &Spelled, length: usize) -> Vec<bool> {
+        let pattern: Vec<u8> = spelled.capitals.iter().copied().map(u8::from).collect();
+        let mut dice = self.scope.dice(&pattern);
+        std::iter::once(true)
+            .chain((1..length).map(|_| dice.bit() == 1))
+            .collect()
+    }
+
+    /// The same for a text that can have fewer letters than the real value.
+    fn short_capitals(
         &mut self,
         tag: String,
         spelled: &Spelled,
         value: &[u8],
     ) -> Result<String, &'static str> {
-        let Some(last) = spelled.capitals.iter().rposition(|is_capital| *is_capital) else {
-            return Ok(tag);
-        };
-        let is_capital: Vec<bool> = if last < tag.len() {
-            spelled.capitals.clone()
-        } else {
-            let pattern: Vec<u8> = spelled.capitals.iter().copied().map(u8::from).collect();
-            let mut dice = self.scope.dice(&pattern);
-            std::iter::once(true)
-                .chain((1..tag.len()).map(|_| dice.bit() == 1))
-                .collect()
-        };
-        let is_shortened = last >= tag.len();
-        let written: String = tag
-            .chars()
-            .enumerate()
-            .map(|(place, letter)| {
-                if is_capital.get(place) == Some(&true) {
-                    letter.to_ascii_uppercase()
-                } else {
-                    letter
+        let last = spelled.capitals.iter().rposition(|is_capital| *is_capital);
+        match last {
+            None => Ok(tag),
+            Some(last) if last < tag.len() => Ok(write_capitals(&tag, &spelled.capitals)),
+            Some(_) => {
+                let written = write_capitals(&tag, &self.pattern(spelled, tag.len()));
+                if self.collation.counts_case() {
+                    self.no_clash(&written, value)?;
                 }
-            })
-            .collect();
-        if is_shortened {
-            self.no_clash(&written, value)?;
+                Ok(written)
+            }
         }
-        Ok(written)
     }
 
     /// Puts the spaces back that the real value ends with. Some collations
@@ -449,11 +552,12 @@ impl Masker {
         if !self.use_as.is_distinct {
             return Ok(());
         }
-        let hash = |bytes: &[u8]| {
-            let mut dice = self.scope.dice(bytes);
-            u64::from(dice.below(u32::MAX)) << 32 | u64::from(dice.below(u32::MAX))
-        };
-        let (key, source) = (hash(invented.as_bytes()), hash(value));
+        let (key, source) = (hash_of(invented.as_bytes()), hash_of(value));
+        if self.seen.len() >= MOST_SEEN && !self.seen.contains_key(&key) {
+            return Err(
+                "cannot be compared with all others: there are more than 400000 whose invented ones could be the same, use text or null",
+            );
+        }
         match self.seen.insert(key, source) {
             Some(other) if other != source => {
                 Err("got the same invented value as another one, use text or null")
@@ -514,12 +618,16 @@ impl Masker {
         if tag.len() < words::TAG_LENGTH {
             self.no_clash(&tag, spelled.seed.as_bytes())?;
         }
-        Ok(self.capitals(tag, &spelled, text.as_bytes())? + end)
+        Ok(self.short_capitals(tag, &spelled, text.as_bytes())? + end)
     }
 
     fn plain_code(&self, text: &str) -> String {
         if text.bytes().all(|byte| byte.is_ascii_digit()) {
-            return permute_digits(text, Last::Any, &self.scope);
+            return if self.same == Same::ByChance {
+                permute_all(text, Last::Any, &self.scope)
+            } else {
+                permute_digits(text, Last::Any, &self.scope, self.same)
+            };
         }
         if is_hexadecimal(text) {
             return self.hexadecimal(text);
@@ -540,7 +648,8 @@ impl Masker {
                 context.push(b'?');
             }
         }
-        self.scope.permute(&mut digits, &radix, &context);
+        self.scope
+            .permute_with(&mut digits, &radix, &context, self.same);
         let mut digits = digits.into_iter();
         let mut next = || digits.next().unwrap_or(0);
         text.chars()
@@ -635,6 +744,66 @@ fn is_sign(character: char) -> bool {
 /// text has this character.
 const SPLIT: char = '\u{e001}';
 
+/// The first different values of a column.
+#[derive(Debug, Default)]
+pub(crate) struct Few {
+    values: u64,
+    different: Vec<u64>,
+}
+
+impl Few {
+    /// So few different values can be guessed one by one.
+    const MOST: usize = 10;
+
+    pub(crate) fn add(&mut self, value: &[u8]) {
+        self.values += 1;
+        if self.different.len() <= Self::MOST {
+            let hash = hash_of(value);
+            if !self.different.contains(&hash) {
+                self.different.push(hash);
+            }
+        }
+    }
+
+    /// Whether a few values come back again and again.
+    pub(crate) fn is_few(&self) -> bool {
+        (1..=Self::MOST).contains(&self.different.len())
+            && self.values >= 2 * self.different.len() as u64
+    }
+}
+
+/// What is known about values that differ only by what the server ignores.
+#[derive(Debug)]
+pub(crate) enum Spellings {
+    /// They cannot come apart.
+    Same,
+    Counting(HashMap<u64, u64>),
+    /// Two of them did.
+    Apart,
+    /// There were too many values to say it.
+    Unsure,
+}
+
+/// A hash that means nothing outside this run.
+fn hash_of(bytes: &[u8]) -> u64 {
+    static STATE: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    STATE.hash_one(bytes)
+}
+
+/// Makes capitals of the letters whose place says so.
+fn write_capitals(text: &str, capitals: &[bool]) -> String {
+    let mut capitals = capitals.iter();
+    text.chars()
+        .map(|letter| {
+            if letter.is_ascii_alphabetic() && capitals.next() == Some(&true) {
+                letter.to_ascii_uppercase()
+            } else {
+                letter
+            }
+        })
+        .collect()
+}
+
 /// The parts of a text that decide what is invented for it.
 struct Spelled {
     seed: String,
@@ -673,36 +842,50 @@ enum Last {
 
 /// Replaces the digits of a number. Zeros in front stay, and the digit after
 /// them does not become a zero.
-fn permute_digits(text: &str, last: Last, scope: &Scope) -> String {
+fn permute_digits(text: &str, last: Last, scope: &Scope, same: Same) -> String {
     let first = text.find(|character: char| matches!(character, '1'..='9'));
     let Some(first) = first else {
         return text.to_owned();
     };
     let (start, rest) = text.split_at(first);
-    let mut digits: Vec<u32> = rest
+    start.to_owned() + &permute_from(rest, 1, last, scope, same)
+}
+
+/// Replaces all digits, zeros in front as well. A digit can stay what it is.
+fn permute_all(text: &str, last: Last, scope: &Scope) -> String {
+    permute_from(text, 0, last, scope, Same::ByChance)
+}
+
+/// Replaces all digits by others, the first by one that is not below `lowest`.
+fn permute_from(text: &str, lowest: u32, last: Last, scope: &Scope, same: Same) -> String {
+    let mut digits: Vec<u32> = text
         .chars()
         .filter_map(|character| character.to_digit(10))
         .collect();
+    if digits.is_empty() {
+        return text.to_owned();
+    }
     let mut radix = vec![10; digits.len()];
-    digits[0] -= 1;
-    radix[0] = 9;
+    digits[0] -= lowest;
+    radix[0] -= lowest;
     let end = digits.len() - 1;
     let shift = u32::from(last == Last::NotZero && end > 0 && digits[end] != 0);
     digits[end] -= shift;
     radix[end] -= shift;
     let context: &[u8] = if shift == 0 { b"digits" } else { b"fraction" };
-    scope.permute(&mut digits, &radix, context);
+    scope.permute_with(&mut digits, &radix, context, same);
     digits[end] += shift;
-    digits[0] += 1;
+    digits[0] += lowest;
     let mut digits = digits.into_iter();
-    let moved = rest.chars().map(|character| {
-        if character.is_ascii_digit() {
-            char::from_digit(digits.next().unwrap_or(0), 10).unwrap_or('0')
-        } else {
-            character
-        }
-    });
-    start.chars().chain(moved).collect()
+    text.chars()
+        .map(|character| {
+            if character.is_ascii_digit() {
+                char::from_digit(digits.next().unwrap_or(0), 10).unwrap_or('0')
+            } else {
+                character
+            }
+        })
+        .collect()
 }
 
 /// Whether a text is a UUID or a hash. Those stay what they are.

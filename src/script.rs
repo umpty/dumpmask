@@ -7,9 +7,11 @@ use std::ops::Range;
 
 use crate::collation;
 use crate::error::{Error, Result};
+use crate::language::has_unknown;
 use crate::lexer::{Kind, Lexer, Quoting, Token, unquote};
 use crate::name::TableName;
-use crate::settings::{Content, content};
+use crate::settings::{Content, content, names};
+use crate::simple;
 use crate::statement::{Cursor, Statement, introduced, number};
 use crate::table::Table;
 use crate::value::Value;
@@ -84,21 +86,6 @@ const SQL_MODES: &[&str] = &[
 const HEADS: &[&[u8]] = &[b"-- MySQL dump ", b"-- MariaDB dump "];
 const TAIL: &[u8] = b"-- Dump completed";
 
-/// Statements that hold names and settings only.
-const PLAIN: &[&str] = &[
-    "drop database",
-    "drop schema",
-    "drop sequence",
-    "unlock tables",
-    "commit",
-    "start transaction",
-    "begin",
-    "flush",
-    "alter database",
-    "analyze",
-    "do setval",
-    "select setval",
-];
 const CODE: &[&str] = &[
     "view",
     "trigger",
@@ -107,6 +94,7 @@ const CODE: &[&str] = &[
     "event",
     "package body",
     "package",
+    "library",
 ];
 /// What Percona Server writes around the data for one of its engines. These
 /// are always the same, so they are known by every letter.
@@ -176,7 +164,7 @@ pub(crate) enum Meaning {
     Table(Box<Table>),
     /// A stand-in for a view, which holds the names of its columns only.
     Placeholder(TableName),
-    /// A view, trigger, routine or event.
+    /// A view, trigger, routine, event or library.
     Code(Routine),
     /// Something about the server and not about its data.
     Server(Server),
@@ -188,10 +176,12 @@ pub(crate) struct Routine {
     pub(crate) definer: Option<Range<usize>>,
     pub(crate) content: Content,
     /// What has to be there when it is made: the tables, views and functions
-    /// of a view, and the table of a trigger.
+    /// of a view, the table of a trigger, and the libraries of a routine.
     pub(crate) uses: Vec<TableName>,
     /// The whole statement after the account that defined it.
     pub(crate) range: Range<usize>,
+    /// What stands behind the name.
+    pub(crate) body: Range<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -306,6 +296,7 @@ impl<R: Read> Script<R> {
                 .iter()
                 .any(|verb| word.eq_ignore_ascii_case(verb));
         let mut kind = first;
+        let mut is_create = false;
         loop {
             let start = statement.raw.len();
             let bytes = self.lexer.token();
@@ -326,10 +317,16 @@ impl<R: Read> Script<R> {
             if kind == Kind::End {
                 break;
             }
-            kind = self
-                .lexer
-                .next()?
-                .ok_or_else(|| statement.error("the dump ends inside this statement"))?;
+            if kind == Kind::Word {
+                is_create |= bytes.eq_ignore_ascii_case(b"create");
+            }
+            let is_between = matches!(kind, Kind::Space | Kind::Comment | Kind::Open | Kind::Close);
+            if !is_between {
+                self.lexer.takes_dollars =
+                    is_create && kind == Kind::Word && bytes.eq_ignore_ascii_case(b"as");
+            }
+            let next = self.lexer.next()?;
+            kind = next.ok_or_else(|| statement.error("the dump ends inside this statement"))?;
         }
         if is_insert {
             return Err(statement.error("this INSERT has no VALUES"));
@@ -495,7 +492,7 @@ impl<R: Read> Script<R> {
         }
         if cursor.take("use") {
             self.database = Some(cursor.name()?);
-            return structure(statement, &cursor);
+            return simple::end(&cursor, vec![]);
         }
         if cursor.is("create") {
             return self.create(statement);
@@ -530,10 +527,7 @@ impl<R: Read> Script<R> {
                 }
             }
         }
-        if PLAIN.iter().any(|words| cursor.take(words)) {
-            return structure(statement, &cursor);
-        }
-        Err(cursor.unexpected())
+        simple::read(cursor)
     }
 
     fn create(&mut self, statement: &Statement) -> Result<Meaning> {
@@ -542,28 +536,11 @@ impl<R: Read> Script<R> {
         let mut cursor = statement.cursor();
         cursor.at += 1;
         if cursor.take("database") || cursor.take("schema") {
-            return structure(statement, &cursor);
-        }
-        cursor.take("or replace");
-        for (words, server) in [
-            ("user", Server::Accounts),
-            ("role", Server::Accounts),
-            ("server", Server::Accounts),
-        ] {
-            if cursor.take(words) {
-                return Ok(Meaning::Server(server));
-            }
-        }
-        if cursor.take("sequence") {
             cursor.take("if not exists");
-            let name = cursor.table_name(database)?;
-            structure(statement, &cursor)?;
-            return Ok(Meaning::Structure {
-                comments: vec![],
-                about: vec![About::Sequence(format!("sequence {name}"))],
-            });
+            cursor.name()?;
+            return simple::database(cursor);
         }
-        if cursor.is("table") || cursor.is("temporary") {
+        if cursor.is("table") || cursor.is("temporary") || cursor.clone().take("or replace table") {
             let is_stand_in =
                 statement.tokens[0].kind == Kind::Open && statement.raw.starts_with(b"/*!50001");
             let table = Table::read(statement, database)?;
@@ -572,49 +549,45 @@ impl<R: Read> Script<R> {
             }
             return Ok(Meaning::Table(Box::new(table)));
         }
-        let mut definer = None;
-        while !cursor.is_done() {
-            // A view also says SQL SECURITY DEFINER.
-            let is_followed = cursor
-                .tokens
-                .get(cursor.at + 1)
-                .is_some_and(|token| token.kind == Kind::Symbol(b'='));
-            if cursor.is("definer") && is_followed {
-                definer = Some(read_definer(&mut cursor)?);
-                continue;
+        let definer = read_start(&mut cursor)?;
+        for words in ["user", "role", "server"] {
+            if cursor.take(words) {
+                return Ok(Meaning::Server(Server::Accounts));
             }
-            for kind in CODE {
-                if !cursor.take(kind) {
-                    continue;
-                }
-                cursor.take("if not exists");
-                let name = cursor.table_name(database)?;
-                if *kind == "view" && is_placeholder(cursor.clone()) {
-                    return Ok(Meaning::Placeholder(name));
-                }
-                let start = definer
-                    .as_ref()
-                    .map_or(0, |definer: &Range<usize>| definer.end);
-                let range = start..statement.raw.len();
-                return Ok(Meaning::Code(Routine {
-                    title: format!("{kind} {name}"),
-                    database: name.database.clone(),
-                    definer,
-                    content: content(statement, &range),
-                    uses: match *kind {
-                        "view" => used_by_view(&cursor, name.database.as_deref()),
-                        "trigger" => table_of_trigger(cursor, name.database.as_deref())?,
-                        _ => vec![],
-                    },
-                    range,
-                }));
-            }
-            if cursor.kind() == Some(Kind::Text) {
-                break;
-            }
-            cursor.at += 1;
         }
-        Err(cursor.unexpected())
+        if cursor.take("sequence") {
+            cursor.take("if not exists");
+            let name = cursor.table_name(database)?;
+            return simple::sequence(cursor, format!("sequence {name}"));
+        }
+        let Some(kind) = CODE.iter().find(|kind| cursor.take(kind)) else {
+            return Err(cursor.unexpected());
+        };
+        cursor.take("if not exists");
+        let name = cursor.table_name(database)?;
+        if *kind == "view" && is_placeholder(cursor.clone()) {
+            return Ok(Meaning::Placeholder(name));
+        }
+        let own = name.database.as_deref();
+        let start = definer
+            .as_ref()
+            .map_or(0, |definer: &Range<usize>| definer.end);
+        let body = cursor.range().start..statement.raw.len();
+        let (content, uses) = match *kind {
+            "view" => (view_content(&cursor)?, used_by_view(&cursor, own)),
+            "trigger" => (Content::Text, table_of_trigger(cursor, own)?),
+            "function" | "procedure" => (Content::Text, libraries(cursor, own)?),
+            _ => (Content::Text, vec![]),
+        };
+        Ok(Meaning::Code(Routine {
+            title: format!("{kind} {name}"),
+            database: name.database.clone(),
+            definer,
+            content,
+            uses,
+            range: start..statement.raw.len(),
+            body,
+        }))
     }
 
     /// Reads settings. Each has to be one that a dump makes, with a value that
@@ -849,35 +822,6 @@ fn about_table(mut cursor: Cursor, database: Option<&str>) -> Result<Meaning> {
     })
 }
 
-/// A statement that may hold a comment and no other text.
-fn structure(statement: &Statement, cursor: &Cursor) -> Result<Meaning> {
-    let mut cursor = cursor.clone();
-    let mut comments = vec![];
-    while !cursor.is_done() {
-        let start = cursor.range().start;
-        if cursor.take("comment") {
-            cursor.take_symbol(b'=');
-            if cursor.kind() == Some(Kind::Text) {
-                cursor.at += 1;
-                comments.push(statement.with_space(start..cursor.end_before()));
-                continue;
-            }
-        }
-        if cursor.kind() == Some(Kind::Text) {
-            let text = unquote(cursor.bytes(), statement.quoting.backslash);
-            // MySQL writes ENCRYPTION='N' behind the name of a database.
-            if text != b"N" && text != b"Y" {
-                return Err(cursor.unexpected());
-            }
-        }
-        cursor.at += 1;
-    }
-    Ok(Meaning::Structure {
-        comments,
-        about: vec![],
-    })
-}
-
 /// Reads `DEFINER=user@host` with the space after it.
 fn read_definer(cursor: &mut Cursor) -> Result<Range<usize>> {
     let start = cursor.range().start;
@@ -901,6 +845,117 @@ fn read_definer(cursor: &mut Cursor) -> Result<Range<usize>> {
         .iter()
         .find(|token| token.range.start == end && token.kind == Kind::Space);
     Ok(start..after.map_or(end, |token| token.range.end))
+}
+
+/// Reads what can stand between `CREATE` and the kind of object. Returns the
+/// place of the account that defined it.
+fn read_start(cursor: &mut Cursor) -> Result<Option<Range<usize>>> {
+    const KNOWN: &[&str] = &[
+        "or replace",
+        "aggregate",
+        "sql security definer",
+        "sql security invoker",
+    ];
+    let mut definer = None;
+    loop {
+        if cursor.is("definer") {
+            definer = Some(read_definer(cursor)?);
+        } else if cursor.take("algorithm") {
+            cursor.take_symbol(b'=');
+            if !["undefined", "merge", "temptable"]
+                .iter()
+                .any(|word| cursor.take(word))
+            {
+                return Err(cursor.unexpected());
+            }
+        } else if !KNOWN.iter().any(|words| cursor.take(words)) {
+            return Ok(definer);
+        }
+    }
+}
+
+/// What a view holds. The cursor stands behind its name.
+fn view_content(cursor: &Cursor) -> Result<Content> {
+    let mut cursor = cursor.clone();
+    if cursor.kind() == Some(Kind::Symbol(b'(')) {
+        names(&mut cursor)?;
+    }
+    if !cursor.take("as") {
+        return Err(cursor.unexpected());
+    }
+    let statement = cursor.statement;
+    let start = cursor.range().start;
+    // The server writes this part in a comment of its own.
+    let mut last = cursor.clone();
+    let mut end = statement.raw.len();
+    while !last.is_done() {
+        let place = last.range().start;
+        if ["with cascaded check option", "with local check option"]
+            .iter()
+            .any(|words| last.take(words))
+            && last.is_done()
+        {
+            end = place;
+        } else if !last.is_done() {
+            last.at += 1;
+        }
+    }
+    let before = |token: &&Token| token.range.end <= end && token.kind != Kind::Space;
+    if end < statement.raw.len()
+        && let Some(open) = statement.tokens.iter().rfind(before)
+        && open.kind == Kind::Open
+    {
+        end = open.range.start;
+    }
+    let body = start..end;
+    let whole = 0..statement.raw.len();
+    let mut tokens = statement.within(&whole);
+    let holds_text = tokens.any(|token| match token.kind {
+        Kind::Comment => true,
+        Kind::Name => is_written_by_server(statement.bytes(&token.range)),
+        _ => false,
+    });
+    if holds_text || has_unknown(statement, &body, |_| false) {
+        return Ok(Content::Text);
+    }
+    Ok(content(statement, &body))
+}
+
+/// Whether a name was made of a piece of the query with a text or a comment in
+/// it, as the server does for a column that has none.
+fn is_written_by_server(name: &[u8]) -> bool {
+    let inner = &name[1..name.len() - 1];
+    [&b"'"[..], b"\"", b"/*", b"*/", b"--", b"#", b"$$"]
+        .iter()
+        .any(|mark| memchr::memmem::find(inner, mark).is_some())
+}
+
+/// The libraries behind `USING` in a routine of another language.
+fn libraries(mut cursor: Cursor, database: Option<&str>) -> Result<Vec<TableName>> {
+    let mut used = vec![];
+    if cursor.kind() == Some(Kind::Symbol(b'(')) {
+        cursor.brackets()?;
+    }
+    while !cursor.is_done() && !cursor.is("as") && !cursor.is("begin") && !cursor.is("return") {
+        if cursor.take("using") && cursor.take_symbol(b'(') {
+            while !cursor.take_symbol(b')') {
+                used.push(cursor.table_name(database)?);
+                if cursor.take("as") {
+                    cursor.name()?;
+                }
+                cursor.take_symbol(b',');
+            }
+            break;
+        }
+        cursor.at += 1;
+    }
+    if database.is_none() {
+        // The server writes the name of the database, which such a dump has not.
+        for library in &mut used {
+            library.database = None;
+        }
+    }
+    Ok(used)
 }
 
 /// The tables, views and functions in a view. The server writes each column

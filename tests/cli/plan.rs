@@ -30,7 +30,7 @@ fn proposes_masks_by_value_and_by_name() {
         (
             "char(9)",
             "('111222333'),('123456782'),('111222333'),('123456782'),('111222333')",
-            "code",
+            "code or same",
         ),
         ("varchar(20)", "('blue')", "DECIDE"),
         ("int", "(5)", "DECIDE"),

@@ -6,8 +6,8 @@ use crate::table::Column;
 use crate::value::Value;
 
 const SALT_BYTES: usize = 16;
-/// A mark tells one change in a million apart from none, and is too short to
-/// find out which text it was made of.
+/// A mark tells one change in a million apart from none. It also confirms a
+/// guess, so it only stands for what is copied or still has to be decided on.
 const MARK_LENGTH: usize = 5;
 /// A default with fewer letters says nothing about anybody.
 const SHORT: usize = 2;

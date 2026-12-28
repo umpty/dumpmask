@@ -55,11 +55,14 @@ pub(crate) fn tag(dice: &mut Dice, length: usize) -> String {
     tag
 }
 
-/// Appends invented words until the text has exactly this many characters.
-pub(crate) fn fill(text: &mut String, length: usize, dice: &mut Dice) {
+/// Appends invented words until the text has exactly this many characters, with
+/// at most this many spaces between them.
+pub(crate) fn fill(text: &mut String, length: usize, spaces: usize, dice: &mut Dice) {
+    let mut spaces = spaces;
     while text.len() < length {
-        if !text.is_empty() {
+        if !text.is_empty() && spaces > 0 {
             text.push(' ');
+            spaces -= 1;
         }
         for _ in 0..=dice.below(3) {
             text.push_str(dice.pick(STARTS));

@@ -20,6 +20,14 @@ const SHORTEST_BLOCK: usize = 4;
 /// Four bytes are evenly spread over the few choices that there are here.
 const DRAW: usize = 4;
 
+/// Whether something can become what it was. Never tells a little: who knows
+/// both values of a column knows one from the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Same {
+    Never,
+    ByChance,
+}
+
 pub(crate) struct Key([u8; KEY_BYTES]);
 
 impl Key {
@@ -56,16 +64,27 @@ impl Scope {
     /// For one context no two inputs have the same output. Where there are so
     /// few inputs that one could stay the same by chance, none does.
     pub(crate) fn permute(&self, digits: &mut [u32], radix: &[u32], context: &[u8]) {
+        self.permute_with(digits, radix, context, Same::Never);
+    }
+
+    /// The same with a say in whether an input can stay what it is.
+    pub(crate) fn permute_with(
+        &self,
+        digits: &mut [u32],
+        radix: &[u32],
+        context: &[u8],
+        same: Same,
+    ) {
         assert_eq!(digits.len(), radix.len());
         if let ([digit], [radix]) = (&mut *digits, radix) {
-            *digit = self.shuffled(*digit, *radix, context);
+            *digit = self.shuffled(*digit, *radix, context, same);
             return;
         }
         let start = self.short_round(context);
         let inputs = radix
             .iter()
             .try_fold(1_u32, |inputs, radix| inputs.checked_mul(*radix));
-        if inputs.is_some() {
+        if inputs.is_some() && same == Same::Never {
             // The network puts all inputs in some order. Going back to the
             // place in it, one step on, and forth again makes one large circle.
             for round in (0..ROUNDS).rev() {
@@ -139,11 +158,12 @@ impl Scope {
         swapped(place, count, |last| dice.below(last + 1))
     }
 
-    /// The place of a digit after a shuffle of all digits below the radix that
-    /// leaves none in its place, by the algorithm of Sattolo.
-    fn shuffled(&self, digit: u32, radix: u32, context: &[u8]) -> u32 {
+    /// The place of a digit after a shuffle of all digits below the radix. The
+    /// algorithm of Sattolo leaves none in its place.
+    fn shuffled(&self, digit: u32, radix: u32, context: &[u8], same: Same) -> u32 {
         let mut dice = Dice::new(self.round(ROUNDS, context).finalize_xof());
-        swapped(digit, radix, |last| dice.below(last))
+        let more = u32::from(same == Same::ByChance);
+        swapped(digit, radix, |last| dice.below(last + more))
     }
 }
 

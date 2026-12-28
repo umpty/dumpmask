@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use toml::{Table as Toml, Value as TomlValue};
 
+use crate::collation::{self, Collation};
 use crate::decision::{Decision, Mask};
 use crate::detect::Finding;
 use crate::name::{ColumnName, TableName, plain};
@@ -15,6 +16,8 @@ pub(crate) const VERSION: i64 = 1;
 pub(crate) const ROWS: &str = "*";
 /// The name under which the salt of the marks stands.
 pub(crate) const SALT: &str = "salt";
+/// Stands behind the collation of a column with a unique key.
+pub(crate) const UNIQUE: &str = "unique";
 const DECIDE: &str = "DECIDE";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +61,34 @@ pub(crate) struct Plan {
     pub(crate) salt: Salt,
     /// The columns that others follow.
     pub(crate) followed: HashSet<ColumnName>,
+    /// How the server compares each text, by the name of the column.
+    pub(crate) collations: HashMap<String, Compared>,
+    /// For columns that are followed: the rule that all who follow share.
+    pub(crate) rules: HashMap<ColumnName, Rule>,
+}
+
+/// How a column compares its texts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Compared {
+    pub(crate) by: String,
+    pub(crate) is_unique: bool,
+}
+
+impl std::fmt::Display for Compared {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        out.write_str(&self.by)?;
+        if self.is_unique {
+            write!(out, ", {UNIQUE}")?;
+        }
+        Ok(())
+    }
+}
+
+/// How a group of columns compares its texts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rule {
+    pub(crate) collation: Collation,
+    pub(crate) is_unique: bool,
 }
 
 impl TablePlan {
@@ -98,6 +129,8 @@ impl Plan {
             seen: HashMap::new(),
             salt: Salt::read(""),
             followed: HashSet::new(),
+            collations: HashMap::new(),
+            rules: HashMap::new(),
         };
         if toml.get("version") != Some(&TomlValue::Integer(VERSION)) {
             return Err(format!("the plan does not start with version = {VERSION}"));
@@ -108,6 +141,9 @@ impl Plan {
                 ("settings", TomlValue::Table(settings)) => plan.settings(settings, &mut problems),
                 ("code", TomlValue::Table(code)) => plan.code(code, &mut problems),
                 ("seen", TomlValue::Table(seen)) => plan.read_seen(seen, &mut problems),
+                ("collations", TomlValue::Table(texts)) => {
+                    plan.read_collations(texts, &mut problems);
+                }
                 ("tables", TomlValue::Table(tables)) => plan.tables(tables, &mut problems),
                 _ => problems.push(format!("the plan has an unknown part: {}", plain(key))),
             }
@@ -116,6 +152,7 @@ impl Plan {
             plan.resolve(&mut problems);
         }
         if problems.is_empty() {
+            plan.make_rules();
             return Ok(plan);
         }
         Err(problems.join("\n"))
@@ -148,6 +185,58 @@ impl Plan {
                 None => problems.push(format!("{}: write what was seen", plain(title))),
             }
         }
+    }
+
+    fn read_collations(&mut self, texts: &Toml, problems: &mut Vec<String>) {
+        for (name, value) in texts {
+            let text = value.as_str().unwrap_or_default();
+            let mut words = text.split(", ");
+            let by = words.next().unwrap_or_default();
+            let more = words.next();
+            if !(by.is_empty() || collation::is_name(by)) || !matches!(more, None | Some(UNIQUE)) {
+                problems.push(format!("{}: write the name of a collation", plain(name)));
+                continue;
+            }
+            let compared = Compared {
+                by: by.to_owned(),
+                is_unique: more.is_some(),
+            };
+            self.collations.insert(name.clone(), compared);
+        }
+    }
+
+    /// Finds one rule for every group of columns that follow each other. Where
+    /// one of them is not known there is none.
+    fn make_rules(&mut self) {
+        let mut groups: HashMap<ColumnName, Vec<(ColumnName, Option<&Compared>)>> = HashMap::new();
+        for (table, plan) in &self.tables {
+            for column in plan.columns.keys() {
+                let name = table.column(column).folded();
+                let Ok((root, _)) = self.root(&name) else {
+                    continue;
+                };
+                if self.followed.contains(&root) {
+                    let compared = self.collations.get(&name.to_string());
+                    groups.entry(root).or_default().push((name, compared));
+                }
+            }
+        }
+        let rules = groups.into_iter().filter_map(|(root, mut members)| {
+            members.sort_by(|one, other| one.0.cmp(&other.0));
+            let members: Option<Vec<_>> = members
+                .into_iter()
+                .map(|(_, compared)| {
+                    compared.map(|compared| (Collation::new(&compared.by), compared.is_unique))
+                })
+                .collect();
+            let members = members?;
+            let rule = Rule {
+                collation: Collation::of_group(&members),
+                is_unique: members.iter().any(|(_, is_unique)| *is_unique),
+            };
+            Some((root, rule))
+        });
+        self.rules = rules.collect();
     }
 
     fn code(&mut self, code: &Toml, problems: &mut Vec<String>) {

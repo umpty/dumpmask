@@ -130,6 +130,7 @@ fn shows_no_value_and_says_what_is_open() {
             assert!(!shown.contains(real), "{real} in {shown}");
         }
         assert!(shown.contains("to decide by hand"));
+        assert!(shown.contains("--mask-undecided"), "{shown}");
         for title in [
             "view marked",
             "trigger marked",
@@ -201,4 +202,41 @@ fn writes_a_file_and_never_over_one() {
     assert_eq!(second.code, Some(1));
     assert!(second.err.contains("exists already"), "{}", second.err);
     assert_eq!(place.names(), ["dump.sql", "plan.toml"]);
+}
+
+#[test]
+fn names_of_people_in_shop_columns_get_a_name_mask() {
+    let columns = [
+        "customers_name",
+        "delivery_name",
+        "billing_name",
+        "shipping_name",
+        "cc_owner",
+        "customer_names",
+        "recipient",
+        "contacts_name",
+        "klantnaam",
+        "klant_naam",
+        "eigenaar",
+        "ontvanger",
+    ];
+    let list: Vec<String> = columns
+        .iter()
+        .map(|name| format!("`{name}` varchar(64)"))
+        .collect();
+    let dump = format!("CREATE TABLE orders ({});\n", list.join(", "));
+    let plan = plan(&dump);
+    for name in columns {
+        let line = plan
+            .lines()
+            .find(|line| line.starts_with(&format!("{name} = ")))
+            .unwrap_or_else(|| panic!("{name}: {plan}"));
+        assert!(line.starts_with(&format!("{name} = \"name\"")), "{line}");
+    }
+    let other = plan_of_columns("billing_date date, sort_order int, customers_id int");
+    assert!(!other.contains("\"name\""), "{other}");
+}
+
+fn plan_of_columns(columns: &str) -> String {
+    plan(&format!("CREATE TABLE t ({columns});\n"))
 }

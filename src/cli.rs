@@ -278,7 +278,7 @@ fn run_plan(arguments: &PlanArguments) -> Result<(), Error> {
     }
     if survey.undecided > 0 {
         complain(&format!(
-            "{} to decide by hand, in {} columns: look for DECIDE in the plan",
+            "{} to decide by hand, in {} columns: look for DECIDE in the plan, or make the plan again with --mask-undecided to let dumpmask decide on all of them",
             survey.undecided, survey.columns
         ));
     } else {

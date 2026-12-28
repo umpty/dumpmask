@@ -58,6 +58,7 @@ pub(crate) struct Lexer<R> {
     line: u64,
     pub(crate) quoting: Quoting,
     double_end: bool,
+    tokens: u64,
     /// Whether a text between dollar signs can start here, as the body of a
     /// routine in another language does.
     pub(crate) takes_dollars: bool,
@@ -75,6 +76,7 @@ impl<R: Read> Lexer<R> {
             line: 1,
             quoting: Quoting::default(),
             double_end: false,
+            tokens: 0,
             takes_dollars: false,
         }
     }
@@ -148,10 +150,36 @@ impl<R: Read> Lexer<R> {
         Ok(true)
     }
 
+    /// Names a dump that is not UTF-8 or starts with a byte order mark.
+    fn check_encoding(&mut self) -> Result<()> {
+        let mut head = [0_u8; 4];
+        for (place, byte) in head.iter_mut().enumerate() {
+            *byte = self.peek(place)?.unwrap_or(b' ');
+        }
+        let is_mark = head[..2] == [0xff, 0xfe] || head[..2] == [0xfe, 0xff];
+        let is_wide = head[1] == 0 && head[3] == 0 && head[0] != 0 && head[2] != 0;
+        let is_wide_big = head[0] == 0 && head[2] == 0 && head[1] != 0 && head[3] != 0;
+        if is_mark || is_wide || is_wide_big {
+            return Err(self.error(
+                "the dump is UTF-16, which dumpmask does not read: write it again as UTF-8, for example with --result-file, or in PowerShell with Out-File -Encoding utf8NoBOM",
+            ));
+        }
+        if head[..3] == [0xef, 0xbb, 0xbf] {
+            return Err(self.error(
+                "the dump starts with a byte order mark (UTF-8 BOM), which a server does not write: remove the first three bytes, or save the file as UTF-8 without a byte order mark",
+            ));
+        }
+        Ok(())
+    }
+
     /// Moves to the next token, or returns `None` at the end of the input.
     pub(crate) fn next(&mut self) -> Result<Option<Kind>> {
         self.line += memchr_iter(b'\n', &self.buffer[self.start..self.end]).count() as u64;
         self.start = self.end;
+        if self.tokens == 0 {
+            self.check_encoding()?;
+        }
+        self.tokens += 1;
         let Some(first) = self.peek(0)? else {
             return Ok(None);
         };

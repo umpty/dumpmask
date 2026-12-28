@@ -45,6 +45,19 @@ pub(crate) enum Geometry {
 }
 
 impl Shape {
+    /// What to look at first: texts, then numbers, then dates.
+    pub(crate) fn rank(&self) -> u8 {
+        match self {
+            Self::Integer { .. }
+            | Self::Decimal
+            | Self::Float { .. }
+            | Self::Bit(_)
+            | Self::Year => 1,
+            Self::Date | Self::DateTime | Self::Timestamp | Self::Time => 2,
+            _ => 0,
+        }
+    }
+
     /// Reads the name of a type with what stands in its brackets.
     pub(crate) fn new(name: &str, arguments: &[Vec<u8>], is_unsigned: bool) -> Self {
         let first = arguments

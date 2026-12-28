@@ -18,6 +18,7 @@ use crate::secret::Key;
 use crate::settings::Content;
 use crate::shape::Shape;
 use crate::statement::{Edits, Statement};
+use crate::survey::is_named_as_reference;
 use crate::value::Value;
 
 pub(crate) struct Ready {
@@ -361,6 +362,20 @@ impl<W: Write> Applier<'_, W> {
                 counters.map(|column| table.name.column(&column.name).folded())
             })
             .collect();
+        let followed: HashSet<ColumnName> = tables
+            .iter()
+            .filter(|table| table.has_rows)
+            .flat_map(|table| {
+                table
+                    .columns
+                    .iter()
+                    .map(|column| table.name.column(&column.name).folded())
+            })
+            .filter_map(|name| match self.plan.root(&name) {
+                Ok((root, _)) if root != name => Some(root),
+                _ => None,
+            })
+            .collect();
         for table in &tables {
             self.report.tables += 1;
             if !table.has_rows {
@@ -368,7 +383,7 @@ impl<W: Write> Applier<'_, W> {
             }
             for column in &table.columns {
                 let name = table.name.column(&column.name).folded();
-                self.finish_column(&name, column, &counters)?;
+                self.finish_column(&name, column, &counters, &followed)?;
             }
         }
         let dropped = &self.report.dropped_tables;
@@ -398,6 +413,7 @@ impl<W: Write> Applier<'_, W> {
         name: &ColumnName,
         column: &ReadyColumn,
         counters: &HashSet<ColumnName>,
+        followed: &HashSet<ColumnName>,
     ) -> Result<()> {
         match &column.action {
             Action::Keep => {
@@ -409,15 +425,19 @@ impl<W: Write> Applier<'_, W> {
                     Decision::Keep(accepted) => accepted.as_slice(),
                     _ => &[],
                 };
-                let place = if counters.contains(&root) {
-                    &mut self.report.counters
+                if counters.contains(&root) {
+                    self.report
+                        .counters
+                        .entry(name.table.clone())
+                        .or_default()
+                        .push(plain(&name.column));
                 } else {
-                    &mut self.report.chosen
-                };
-                place
-                    .entry(name.table.clone())
-                    .or_default()
-                    .push(plain(&name.column));
+                    self.report
+                        .chosen
+                        .entry(name.table.clone())
+                        .or_default()
+                        .push((column.shape.rank(), plain(&name.column)));
+                }
                 self.report
                     .look_at(&name.to_string(), &column.evidence, accepted);
             }
@@ -440,6 +460,15 @@ impl<W: Write> Applier<'_, W> {
                     return Ok(());
                 };
                 let (root, _) = self.plan.root(name).map_err(Error::Refused)?;
+                if root == *name
+                    && !followed.contains(name)
+                    && is_named_as_reference(&column.name, &column.shape)
+                {
+                    self.report.doubts.push(format!(
+                        "{}: named like a reference, but masked on its own. A join through it finds fewer rows unless it follows the column that it refers to",
+                        plain(&name.to_string())
+                    ));
+                }
                 self.numbers.entry(root).or_default().push((
                     plain(&name.to_string()),
                     most,

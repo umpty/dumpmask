@@ -9,7 +9,7 @@ use crate::apply::{Nothing, describe};
 use crate::decision::{Mask, fitting};
 use crate::error::{Error, Result};
 use crate::facts::{Facts, Kind};
-use crate::mask::{Masker, SHORTEST_TAG, Use};
+use crate::mask::{MOST_SEEN, Masker, SHORTEST_TAG, Use};
 use crate::name::{ColumnName, TableName, plain};
 use crate::plan::{Compared, ROWS, SALT, VERSION, toml_key, toml_text};
 use crate::prepare::check_mask;
@@ -577,7 +577,20 @@ impl Proposal<'_> {
                     survey.loose.push(plain(&name));
                 }
             }
-            for line in lines.iter().filter(|line| line.paths.is_empty()) {
+            let mut plain_lines: Vec<(&Line, u8)> = lines
+                .iter()
+                .zip(&seen.table.columns)
+                .filter(|(line, _)| line.paths.is_empty())
+                .map(|(line, column)| (line, column.shape.rank()))
+                .collect();
+            plain_lines.sort_by_key(|(line, rank)| {
+                if line.decision == DECIDE {
+                    (0, *rank)
+                } else {
+                    (1, 0)
+                }
+            });
+            for (line, _) in plain_lines {
                 survey.undecided += usize::from(line.decision == DECIDE);
                 _ = writeln!(
                     out,
@@ -670,6 +683,7 @@ impl Proposal<'_> {
             && let Some(mask) = Some(mask).filter(|mask| fits(*mask)).or(safe)
         {
             line.decide(few_values(mask, facts, &fits));
+            line.warn_of_limit(column, facts, is_unique);
             return line;
         }
         let hint = self.relation(seen, column, facts);
@@ -689,11 +703,19 @@ impl Proposal<'_> {
             } else if let Some(mask) = safe {
                 line.decide(few_values(mask, facts, &fits));
             }
+        } else if hint.is_none()
+            && !line.is_loose
+            && !seen.table.is_in_reference(&column.name)
+            && column.shape.rank() > 0
+            && let Some(mask) = safe
+        {
+            line.decide(few_values(mask, facts, &fits));
         } else if facts.is_flag() {
             line.reason += ", only 0 and 1";
         } else if facts.is_few() {
             line.reason += ", only a few different ones";
         }
+        line.warn_of_limit(column, facts, is_unique);
         line
     }
 
@@ -746,40 +768,73 @@ impl Proposal<'_> {
             None if facts.filled == 0 => (0, i64::MIN),
             None => return None,
         };
-        self.tables.iter().find_map(|other| {
-            let table = other.table.name.table.to_lowercase();
-            let is_named = [
-                stem.to_owned(),
-                format!("{stem}s"),
-                format!("{stem}es"),
-                format!("{}ies", stem.trim_end_matches('y')),
-            ]
+        self.tables
             .iter()
-            .any(|plural| {
-                table
-                    .strip_suffix(plural.as_str())
-                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
-            });
-            let place = other
-                .table
-                .columns
+            .filter_map(|other| {
+                let table = other.table.name.table.to_lowercase();
+                let is_exact = [
+                    stem.to_owned(),
+                    format!("{stem}s"),
+                    format!("{stem}es"),
+                    format!("{}ies", stem.trim_end_matches('y')),
+                ]
+                .contains(&table);
+                let is_named = [
+                    stem.to_owned(),
+                    format!("{stem}s"),
+                    format!("{stem}es"),
+                    format!("{}ies", stem.trim_end_matches('y')),
+                ]
                 .iter()
-                .position(|column| column.is_counter)?;
-            let target = other.table.name.column(&other.table.columns[place].name);
-            let is_within = other.facts[place]
-                .span
-                .map_or(facts.filled == 0, |(_, highest)| {
-                    least >= 0 && most <= highest
+                .any(|plural| {
+                    table
+                        .strip_suffix(plural.as_str())
+                        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
                 });
-            let is_itself = other.table.name == seen.table.name
-                && other.table.columns[place].name == column.name;
-            let is_same_database = other.table.name.database == seen.table.name.database;
-            (is_named && is_within && is_same_database && !is_itself).then_some(target)
-        })
+                let place = other
+                    .table
+                    .columns
+                    .iter()
+                    .position(|column| column.is_counter)?;
+                let target = other.table.name.column(&other.table.columns[place].name);
+                let is_within = other.facts[place]
+                    .span
+                    .map_or(facts.filled == 0, |(_, highest)| {
+                        least >= 0 && most <= highest
+                    });
+                let is_itself = other.table.name == seen.table.name
+                    && other.table.columns[place].name == column.name;
+                let is_same_database = other.table.name.database == seen.table.name.database;
+                (is_named && is_within && is_same_database && !is_itself)
+                    .then_some((!is_exact, target))
+            })
+            .min_by_key(|(is_suffix, _)| *is_suffix)
+            .map(|(_, target)| target)
     }
 }
 
 impl Line {
+    /// Says that `apply` will stop at this column, because it cannot compare
+    /// so many values.
+    fn warn_of_limit(&mut self, column: &Column, facts: &Facts, is_unique: bool) {
+        let many = match self.decision.as_str() {
+            "text" | "email" => {
+                column.collation.counts_case() && facts.far_capitals > MOST_SEEN as u64
+            }
+            "code" => {
+                matches!(column.shape, Shape::Text(room) if room < SHORTEST_TAG as u64)
+                    && facts.foreign > MOST_SEEN as u64
+            }
+            _ => false,
+        };
+        if is_unique && many {
+            _ = write!(
+                self.reason,
+                ", apply stops here: more than {MOST_SEEN} values could clash and cannot all be compared, so use null"
+            );
+        }
+    }
+
     fn decide(&mut self, mask: Mask) {
         mask.word().clone_into(&mut self.decision);
         self.reason += match mask {
@@ -914,7 +969,7 @@ fn is_name_of_person(words: &[String]) -> bool {
     in_list(ALONE) || (in_list(WHO) && has_name)
 }
 
-fn is_named_as_reference(name: &str, shape: &Shape) -> bool {
+pub(crate) fn is_named_as_reference(name: &str, shape: &Shape) -> bool {
     let is_number = matches!(shape, Shape::Integer { is_flag: false, .. });
     let words = words_of(name);
     is_number && words.len() > 1 && words.iter().any(|word| word == "id")

@@ -58,6 +58,9 @@ pub(crate) struct Lexer<R> {
     line: u64,
     pub(crate) quoting: Quoting,
     double_end: bool,
+    /// Whether a text between dollar signs can start here, as the body of a
+    /// routine in another language does.
+    pub(crate) takes_dollars: bool,
 }
 
 impl<R: Read> Lexer<R> {
@@ -72,6 +75,7 @@ impl<R: Read> Lexer<R> {
             line: 1,
             quoting: Quoting::default(),
             double_end: false,
+            takes_dollars: false,
         }
     }
 
@@ -169,12 +173,27 @@ impl<R: Read> Lexer<R> {
             b'/' if self.starts_with(b"/*")? => self.block()?,
             b'*' if self.peek(1)? == Some(b'/') => (Kind::Close, 2),
             b'0'..=b'9' => (Kind::Number, self.number()?),
+            b'$' if self.takes_dollars && self.dollar_tag()? > 0 => {
+                let tag = self.dollar_tag()?;
+                let mark = self.buffer[self.start..self.start + tag].to_vec();
+                (Kind::Text, self.until(tag, &mark)?)
+            }
             _ if is_word(first) => (Kind::Word, self.while_byte(1, is_word)?),
             b'!'..=b'~' if first != b'\\' => (Kind::Symbol(first), 1),
             _ => return Err(self.error("a character that no dump has here")),
         };
         self.end = self.start + length;
         Ok(Some(kind))
+    }
+
+    /// The length of `$$` or `$tag$`, or 0 when neither is here.
+    fn dollar_tag(&mut self) -> Result<usize> {
+        let end = self.while_byte(1, |byte| is_word(byte) && byte != b'$')?;
+        Ok(if self.peek(end)? == Some(b'$') {
+            end + 1
+        } else {
+            0
+        })
     }
 
     fn starts_comment(&mut self) -> Result<bool> {
@@ -218,7 +237,7 @@ impl<R: Read> Lexer<R> {
                 if mark == b"\n" {
                     return Ok(self.filled - self.start);
                 }
-                return Err(self.error("the dump ends inside a comment"));
+                return Err(self.error("the dump ends inside a comment or a text"));
             }
         }
     }
@@ -302,6 +321,10 @@ pub(crate) struct Token {
 /// The value of a quoted text or name.
 pub(crate) fn unquote(token: &[u8], backslash: bool) -> Vec<u8> {
     let quote = token[0];
+    if quote == b'$' {
+        let tag = memchr(b'$', &token[1..]).map_or(1, |end| end + 2);
+        return token[tag..token.len() - tag].to_vec();
+    }
     let inner = &token[1..token.len() - 1];
     let mut value = Vec::with_capacity(inner.len());
     let mut bytes = inner.iter().copied();

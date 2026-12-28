@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 use crate::facts::{Facts, Kind};
 use crate::mask::{Masker, SHORTEST_TAG, Use};
 use crate::name::{ColumnName, TableName, plain};
-use crate::plan::{ROWS, SALT, VERSION, toml_key, toml_text};
+use crate::plan::{Compared, ROWS, SALT, VERSION, toml_key, toml_text};
 use crate::prepare::check_mask;
 use crate::script::{Insert, Item, Meaning, Raw, Routine, Rows, Script, Server};
 use crate::secret::Key;
@@ -64,6 +64,7 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
     let mut reader = Reader {
         salt,
         marks: vec![],
+        lists: BTreeSet::new(),
         tables: vec![],
         places: HashMap::new(),
         code: vec![],
@@ -97,8 +98,11 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
         tables: &reader.tables,
         undecided,
     };
-    let mut survey = proposal.write(&reader.code, &reader.server);
-    reader.finish(&salt_text, &mut survey.toml);
+    let lines = proposal.lines();
+    let mut survey = proposal.write(&lines, &reader.code, &reader.server);
+    let decisions = proposal.decisions(&lines);
+    proposal.write_collations(&decisions, &mut survey.toml);
+    reader.finish(&salt_text, &decisions, undecided, &mut survey.toml);
     Ok(survey)
 }
 
@@ -107,6 +111,8 @@ struct Reader {
     salt: Salt,
     /// What stands under `[seen]`.
     marks: Vec<(String, String)>,
+    /// The columns with a list, which stays when the values are masked by chance.
+    lists: BTreeSet<String>,
     tables: Vec<Seen>,
     places: HashMap<TableName, usize>,
     code: Vec<Part>,
@@ -129,9 +135,9 @@ impl Reader {
         let facts = table.columns.iter().map(|_| Facts::default()).collect();
         if !is_system(table.name.database.as_deref()) {
             for part in &table.code {
-                let mark = self.salt.mark(&part.title, statement.bytes(&part.range));
-                self.marks.push((part.title.clone(), mark));
                 if let Some((decision, reason)) = proposed_code(part) {
+                    let mark = self.salt.mark(&part.title, statement.bytes(&part.range));
+                    self.marks.push((part.title.clone(), mark));
                     add_code(
                         &mut self.code,
                         (part.title.clone(), decision, reason.to_owned()),
@@ -141,6 +147,9 @@ impl Reader {
             for column in &table.columns {
                 let title = table.name.column(&column.name).folded().to_string();
                 let kind = self.salt.column(&title, column);
+                if column.members.is_some() {
+                    self.lists.insert(title.clone());
+                }
                 self.marks.push((title, kind));
             }
         }
@@ -159,7 +168,11 @@ impl Reader {
             match routine.content {
                 Content::Nothing => ("keep", "holds no text"),
                 Content::Short => ("keep", "holds short texts only"),
-                Content::Text => (DECIDE, "holds text or comments: keep or drop"),
+                Content::Text if routine.title.starts_with("view ") => (
+                    DECIDE,
+                    "holds text or words that no server knows: keep or drop",
+                ),
+                Content::Text => (DECIDE, "can hold anything: read it, then keep or drop"),
             }
         };
         self.uses
@@ -174,11 +187,13 @@ impl Reader {
     fn leave_out_users(&mut self, undecided: Undecided) {
         loop {
             let is_out = |used: &TableName| {
-                let titles = [format!("view {used}"), format!("function {used}")];
+                let titles = [
+                    format!("view {used}"),
+                    format!("function {used}"),
+                    format!("library {used}"),
+                ];
                 self.code.iter().any(|(title, decision, _)| {
-                    titles.contains(title)
-                        && (*decision == "drop"
-                            || (*decision == DECIDE && undecided == Undecided::Mask))
+                    titles.contains(title) && left_out(title, decision, undecided)
                 })
             };
             let found = self.uses.iter().find_map(|(title, uses)| {
@@ -221,7 +236,31 @@ impl Reader {
         script.rows(&mut Counter { seen, places })
     }
 
-    fn finish(mut self, salt: &str, out: &mut String) {
+    /// Writes what has no table, and the marks of what is copied or still has
+    /// to be decided on. A mark of anything else would only confirm a guess.
+    fn finish(
+        mut self,
+        salt: &str,
+        decisions: &HashMap<String, String>,
+        undecided: Undecided,
+        out: &mut String,
+    ) {
+        let is_out = |title: &str| {
+            self.code
+                .iter()
+                .any(|(known, decision, _)| known == title && left_out(title, decision, undecided))
+        };
+        self.marks
+            .retain(|(title, mark)| match decisions.get(title) {
+                // Without a hash it only names a type.
+                Some(_) if !mark.contains(' ') => true,
+                Some(decision) => {
+                    decision == DECIDE
+                        || decision.starts_with("keep")
+                        || (decision == Mask::Random.word() && self.lists.contains(title))
+                }
+                None => !is_out(title),
+            });
         for name in self.undefined {
             _ = writeln!(
                 out,
@@ -264,6 +303,12 @@ fn proposed_code(part: &Code) -> Option<(&'static str, &'static str)> {
         _ if part.can_drop => (DECIDE, "holds text: keep or drop"),
         _ => (DECIDE, "holds text: keep is the only choice"),
     })
+}
+
+/// Whether the plan leaves a piece of code out.
+fn left_out(title: &str, decision: &str, undecided: Undecided) -> bool {
+    let is_open = decision == DECIDE && undecided == Undecided::Mask;
+    decision == "drop" || (is_open && !title.starts_with("computed "))
 }
 
 /// The title, the decision and the reason for a piece of code.
@@ -362,7 +407,131 @@ struct Proposal<'a> {
 }
 
 impl Proposal<'_> {
-    fn write(&self, code: &[Part], server: &BTreeMap<Server, usize>) -> Survey {
+    /// What to do with each column of each table.
+    fn lines(&self) -> Vec<Vec<Line>> {
+        let mut lines: Vec<Vec<Line>> = self
+            .tables
+            .iter()
+            .map(|seen| {
+                let columns = 0..seen.table.columns.len();
+                columns.map(|place| self.column(seen, place)).collect()
+            })
+            .collect();
+        self.join_texts(&mut lines);
+        lines
+    }
+
+    /// Lets columns with the same name and kind of text follow the first of
+    /// them, or one with a unique key. A join on them then finds what it found
+    /// before, also where the server ignores an accent.
+    fn join_texts(&self, lines: &mut [Vec<Line>]) {
+        let words = [Mask::Text, Mask::Name, Mask::FirstName, Mask::LastName].map(Mask::word);
+        let mut groups: BTreeMap<_, Vec<(usize, usize)>> = BTreeMap::new();
+        for (table, seen) in self.tables.iter().enumerate() {
+            let database = seen.table.name.database.as_deref();
+            for (place, column) in seen.table.columns.iter().enumerate() {
+                let line = &lines[table][place];
+                let is_free =
+                    seen.facts[place].kind().map(|(kind, _)| kind) == Some(Kind::Sentence);
+                let is_word = matches!(column.kind.as_str(), "varchar" | "char");
+                if is_word && !is_free && words.contains(&line.decision.as_str()) {
+                    let name = column.name.to_lowercase();
+                    let group = (database, name, line.decision.clone());
+                    groups.entry(group).or_default().push((table, place));
+                }
+            }
+        }
+        for places in groups.into_values().filter(|places| places.len() > 1) {
+            let name_of = |(table, place): (usize, usize)| {
+                let seen = &self.tables[table].table;
+                seen.name.column(&seen.columns[place].name).folded()
+            };
+            let is_unique = |(table, place): (usize, usize)| {
+                let seen = &self.tables[table].table;
+                seen.has_unique(&seen.columns[place].name)
+            };
+            let unique = places.iter().copied().find(|place| is_unique(*place));
+            let first = unique.unwrap_or(places[0]);
+            let root = name_of(first);
+            for (table, place) in places.into_iter().filter(|place| *place != first) {
+                let line = &mut lines[table][place];
+                line.decision = format!("follow {root}");
+                _ = write!(line.reason, ", named like {}", plain(&root.to_string()));
+            }
+        }
+    }
+
+    /// The decision on each column, at the end of a chain of followers.
+    fn decisions(&self, lines: &[Vec<Line>]) -> HashMap<String, String> {
+        let mut decisions = HashMap::new();
+        for (seen, lines) in self.tables.iter().zip(lines) {
+            for (column, line) in seen.table.columns.iter().zip(lines) {
+                let name = seen.table.name.column(&column.name).folded().to_string();
+                let decision = if line.paths.is_empty() {
+                    line.decision.clone()
+                } else {
+                    String::new()
+                };
+                decisions.insert(name, decision);
+            }
+        }
+        let end = |decision: &String| {
+            let mut at = decision;
+            for _ in 0..decisions.len() {
+                let next = at.strip_prefix("follow ");
+                match next.and_then(|next| decisions.get(next)) {
+                    Some(next) => at = next,
+                    None => break,
+                }
+            }
+            at.clone()
+        };
+        decisions
+            .iter()
+            .map(|(name, decision)| (name.clone(), end(decision)))
+            .collect()
+    }
+
+    /// Writes how the server compares the texts that are masked.
+    fn write_collations(&self, decisions: &HashMap<String, String>, out: &mut String) {
+        let mut texts = BTreeMap::new();
+        for seen in self.tables {
+            if is_system(seen.table.name.database.as_deref()) {
+                continue;
+            }
+            for column in &seen.table.columns {
+                let name = seen.table.name.column(&column.name).folded().to_string();
+                let is_kept = decisions
+                    .get(&name)
+                    .is_some_and(|one| one.starts_with("keep"));
+                if matches!(column.shape, Shape::Text(_)) && !column.is_computed && !is_kept {
+                    let compared = Compared {
+                        by: column.compares_by.clone(),
+                        is_unique: seen.table.has_unique(&column.name),
+                    };
+                    texts.insert(name, compared);
+                }
+            }
+        }
+        if texts.is_empty() {
+            return;
+        }
+        _ = writeln!(
+            out,
+            "\n# How the server compares each text. Columns that follow each other share one rule.\n[collations]"
+        );
+        for (name, compared) in texts {
+            let compared = toml_text(&compared.to_string());
+            _ = writeln!(out, "{} = {compared}", toml_text(&name));
+        }
+    }
+
+    fn write(
+        &self,
+        lines: &[Vec<Line>],
+        code: &[Part],
+        server: &BTreeMap<Server, usize>,
+    ) -> Survey {
         let mut survey = Survey {
             toml: String::new(),
             columns: 0,
@@ -385,19 +554,15 @@ impl Proposal<'_> {
             _ = writeln!(out, "\n[code]");
         }
         for (title, decision, reason) in code {
-            let is_open = *decision == DECIDE;
-            let decision = if is_open
-                && self.undecided == Undecided::Mask
-                && !title.starts_with("computed ")
-            {
+            let decision = if left_out(title, decision, self.undecided) {
                 "drop"
             } else {
-                survey.undecided += usize::from(is_open);
+                survey.undecided += usize::from(*decision == DECIDE);
                 decision
             };
             _ = writeln!(out, "{} = \"{decision}\" # {reason}", toml_text(title));
         }
-        for seen in self.tables {
+        for (seen, lines) in self.tables.iter().zip(lines) {
             let name = &seen.table.name;
             let key = toml_key(&name.to_string());
             _ = writeln!(out, "\n[tables.{key}]");
@@ -405,9 +570,6 @@ impl Proposal<'_> {
                 _ = writeln!(out, "{} = \"drop\" # the server itself", toml_text(ROWS));
                 continue;
             }
-            let lines: Vec<Line> = (0..seen.table.columns.len())
-                .map(|place| self.column(seen, place))
-                .collect();
             survey.columns += lines.len();
             for (line, column) in lines.iter().zip(&seen.table.columns) {
                 if line.is_loose {
@@ -507,7 +669,7 @@ impl Proposal<'_> {
         if let Some(mask) = proposal
             && let Some(mask) = Some(mask).filter(|mask| fits(*mask)).or(safe)
         {
-            mask.word().clone_into(&mut line.decision);
+            line.decide(few_values(mask, facts, &fits));
             return line;
         }
         let hint = self.relation(seen, column, facts);
@@ -525,8 +687,12 @@ impl Proposal<'_> {
             if let Some(target) = hint {
                 line.decision = format!("follow {target}");
             } else if let Some(mask) = safe {
-                mask.word().clone_into(&mut line.decision);
+                line.decide(few_values(mask, facts, &fits));
             }
+        } else if facts.is_flag() {
+            line.reason += ", only 0 and 1";
+        } else if facts.is_few() {
+            line.reason += ", only a few different ones";
         }
         line
     }
@@ -540,7 +706,9 @@ impl Proposal<'_> {
             let decision = match mask {
                 Some(mask) => mask.word(),
                 None if self.undecided == Undecided::Mask || facts.filled == 0 => {
-                    if facts.is_all_numbers() && facts.filled > 0 {
+                    if facts.is_all_numbers() && facts.is_few() {
+                        Mask::NumberOrSame.word()
+                    } else if facts.is_all_numbers() && facts.filled > 0 {
                         "number"
                     } else {
                         "text"
@@ -609,6 +777,31 @@ impl Proposal<'_> {
             (is_named && is_within && is_same_database && !is_itself).then_some(target)
         })
     }
+}
+
+impl Line {
+    fn decide(&mut self, mask: Mask) {
+        mask.word().clone_into(&mut self.decision);
+        self.reason += match mask {
+            Mask::NumberOrSame | Mask::CodeOrSame => {
+                ", only a few different ones, so one can stay the same by chance"
+            }
+            Mask::Random => ", by chance for each row",
+            _ => "",
+        };
+    }
+}
+
+/// Another mask for a column with a few different values: who knows them all
+/// could tell what a value was from the fact that it is another one now.
+fn few_values(mask: Mask, facts: &Facts, fits: &impl Fn(Mask) -> bool) -> Mask {
+    let other = match mask {
+        Mask::Number if facts.is_flag() && fits(Mask::Random) => Mask::Random,
+        Mask::Number if facts.is_few() => Mask::NumberOrSame,
+        Mask::Code if facts.is_few() => Mask::CodeOrSame,
+        _ => return mask,
+    };
+    if fits(other) { other } else { mask }
 }
 
 fn fits(mask: Mask, table: &Table, column: &Column, is_followed: bool) -> bool {

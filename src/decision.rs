@@ -2,6 +2,7 @@
 
 use crate::detect::Finding;
 use crate::name::{self, ColumnName};
+use crate::secret::Same;
 use crate::shape::Shape;
 
 /// How values are replaced.
@@ -21,6 +22,9 @@ pub(crate) enum Mask {
     Code,
     Date,
     Random,
+    /// The same as `Number` and `Code`, but a value can stay what it is.
+    NumberOrSame,
+    CodeOrSame,
 }
 
 pub(crate) const MASKS: &[(&str, Mask)] = &[
@@ -38,6 +42,8 @@ pub(crate) const MASKS: &[(&str, Mask)] = &[
     ("code", Mask::Code),
     ("date", Mask::Date),
     ("random", Mask::Random),
+    ("number or same", Mask::NumberOrSame),
+    ("code or same", Mask::CodeOrSame),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,10 +66,19 @@ impl Mask {
             .map_or("", |(word, _)| word)
     }
 
+    /// The mask without what it says about values that stay.
+    pub(crate) fn parts(self) -> (Self, Same) {
+        match self {
+            Self::NumberOrSame => (Self::Number, Same::ByChance),
+            Self::CodeOrSame => (Self::Code, Same::ByChance),
+            _ => (self, Same::Never),
+        }
+    }
+
     /// Whether two different values never become the same one.
     pub(crate) fn is_distinct(self) -> bool {
         matches!(
-            self,
+            self.parts().0,
             Self::Null
                 | Self::Text
                 | Self::Email
@@ -79,26 +94,27 @@ impl Mask {
     /// when they do not follow each other.
     pub(crate) fn is_shared(self) -> bool {
         !matches!(
-            self,
+            self.parts().0,
             Self::Number | Self::Code | Self::Date | Self::Random | Self::Null | Self::Empty
         )
     }
 
     /// Says what is wrong with this mask for a type.
     pub(crate) fn misfit(self, shape: &Shape) -> Option<&'static str> {
+        let plain = self.parts().0;
         let (fits, instead) = match shape {
-            Shape::Integer { most, is_flag, .. } => (
-                self == Self::Number
-                    || (self == Self::Date && *most >= 0x7FFF_FFFF)
-                    || (self == Self::Random && *is_flag),
-                "number, or for a time since 1970 date, or for a flag random",
+            Shape::Integer { most, .. } => (
+                matches!(plain, Self::Number | Self::Random)
+                    || (self == Self::Date && *most >= 0x7FFF_FFFF),
+                "number, or for a time since 1970 date, or for 0 and 1 random",
             ),
-            Shape::Decimal | Shape::Float { .. } => (self == Self::Number, "number"),
+            Shape::Decimal | Shape::Float { .. } => (plain == Self::Number, "number"),
             Shape::Bit(_) => (self == Self::Random, "random"),
             Shape::Date | Shape::DateTime | Shape::Timestamp | Shape::Time | Shape::Year => {
                 (self == Self::Date, "date")
             }
-            Shape::Text(_) | Shape::Binary(_) => (self != Self::Random, ""),
+            Shape::Text(_) => (self != Self::Random, ""),
+            Shape::Binary(_) => (self != Self::Random && self != Self::CodeOrSame, ""),
             Shape::Enum(_) | Shape::Set(_) => (
                 matches!(self, Self::Text | Self::Random),
                 "random, or text to rename the values",
@@ -157,12 +173,12 @@ impl Decision {
             }
             Some("computed") if words.next().is_none() => Ok(Self::Computed),
             Some("DECIDE") => Ok(Self::Undecided),
-            Some(word) if words.next().is_none() => MASKS
-                .iter()
-                .find(|(known, _)| *known == word)
-                .map(|(_, mask)| Self::Mask(*mask))
-                .ok_or_else(unknown),
-            _ => Err(unknown()),
+            _ => {
+                let words: Vec<&str> = text.split_ascii_whitespace().collect();
+                let words = words.join(" ");
+                let known = MASKS.iter().find(|(known, _)| *known == words);
+                known.map(|(_, mask)| Self::Mask(*mask)).ok_or_else(unknown)
+            }
         }
     }
 }

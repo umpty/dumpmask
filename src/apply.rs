@@ -11,7 +11,7 @@ use crate::json::{self, Leaf};
 use crate::lexer::{Kind, unquote};
 use crate::mask::Masker;
 use crate::name::{ColumnName, TableName, plain};
-use crate::plan::{Choice, ColumnPlan, Extent, Plan};
+use crate::plan::{Choice, ColumnPlan, Extent, Plan, Rule};
 use crate::report::Report;
 use crate::script::{About, Insert, Item, Meaning, Raw, Routine, Rows, Script, Server};
 use crate::secret::Key;
@@ -53,6 +53,8 @@ pub(crate) struct Applier<'a, W> {
     /// For each column that is followed: the types of the numbers in it and
     /// the longest number.
     numbers: HashMap<ColumnName, Vec<(String, u64, usize)>>,
+    /// For each column that is followed, how the first of its group compares.
+    pub(crate) first_rules: HashMap<ColumnName, Rule>,
 }
 
 /// Reads a dump and writes the masked one.
@@ -66,6 +68,7 @@ pub(crate) fn apply(input: impl Read, plan: &Plan, key: &Key, out: impl Write) -
         report: Report::default(),
         line_ends: 2,
         numbers: HashMap::new(),
+        first_rules: HashMap::new(),
     };
     while let Some(item) = script.next()? {
         match item {
@@ -161,7 +164,6 @@ impl<W: Write> Applier<'_, W> {
                     *self.report.server.entry(server).or_default() += 1;
                     return Ok(());
                 }
-                self.report.keeps_server = true;
             }
         }
         let mut out = Vec::with_capacity(statement.raw.len());
@@ -182,6 +184,9 @@ impl<W: Write> Applier<'_, W> {
         let accepted = match self.plan.code.get(&routine.title) {
             Some(Choice::Drop) => {
                 self.report.dropped_code.push(plain(&routine.title));
+                if self.plan.seen.contains_key(&routine.title) {
+                    self.report.stale.push(plain(&routine.title));
+                }
                 return Ok(None);
             }
             Some(Choice::Keep(accepted)) => accepted.as_slice(),
@@ -198,6 +203,7 @@ impl<W: Write> Applier<'_, W> {
                 About::Table(used.clone()),
                 About::Code(format!("view {used}")),
                 About::Code(format!("function {used}")),
+                About::Code(format!("library {used}")),
             ];
             if about.iter().any(|about| self.drops(about)) {
                 return Err(statement.error(format!(
@@ -222,7 +228,25 @@ impl<W: Write> Applier<'_, W> {
             accepted,
         )
         .map_err(|problem| statement.error(problem))?;
+        self.look_at_hidden(statement, routine, accepted);
         Ok(Some(edits))
+    }
+
+    /// Looks for people in the parts of code that only some servers read.
+    fn look_at_hidden(&mut self, statement: &Statement, routine: &Routine, accepted: &[Finding]) {
+        let mut evidence = Evidence::default();
+        let mut start = None;
+        for token in statement.within(&routine.body) {
+            match (token.kind, start) {
+                (Kind::Open, None) => start = Some(token.range.start),
+                (Kind::Close, Some(open)) => {
+                    evidence.add_text(statement.bytes(&(open..token.range.end)));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        self.report.look_at(&routine.title, &evidence, accepted);
     }
 
     /// Notes that code is copied, and looks at the texts in it.
@@ -319,6 +343,7 @@ impl<W: Write> Applier<'_, W> {
         for (is_kept, what) in [
             (self.plan.keeps_comments, "comments"),
             (self.plan.keeps_definers, "definers"),
+            (self.plan.keeps_server, "statements about the server"),
         ] {
             if is_kept {
                 self.report.code.push(what.to_owned());
@@ -373,9 +398,13 @@ impl<W: Write> Applier<'_, W> {
     ) -> Result<()> {
         match &column.action {
             Action::Keep => {
-                let Ok((root, ColumnPlan::Whole(Decision::Keep(accepted)))) = self.plan.root(name)
-                else {
+                let Ok((root, ColumnPlan::Whole(decision))) = self.plan.root(name) else {
                     return Ok(());
+                };
+                // A generated column that is made of copied ones is copied too.
+                let accepted = match decision {
+                    Decision::Keep(accepted) => accepted.as_slice(),
+                    _ => &[],
                 };
                 let place = if counters.contains(&root) {
                     &mut self.report.counters
@@ -399,7 +428,11 @@ impl<W: Write> Applier<'_, W> {
                     ));
                 }
             }
-            Action::Mask(masker) if masker.mask == Mask::Number => {
+            Action::Mask(masker) => {
+                self.report.doubt_masker(&name.to_string(), masker);
+                if masker.mask != Mask::Number {
+                    return Ok(());
+                }
                 let Shape::Integer { most, .. } = column.shape else {
                     return Ok(());
                 };
@@ -410,7 +443,7 @@ impl<W: Write> Applier<'_, W> {
                     masker.most_digits,
                 ));
             }
-            Action::Mask(_) | Action::Computed => {}
+            Action::Computed => {}
         }
         Ok(())
     }

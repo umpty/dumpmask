@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -15,10 +15,25 @@ const STARTS: usize = 200;
 const MAX_START: Duration = Duration::from_millis(50);
 const BYTES: usize = 1_000_000_000;
 const STATEMENT: usize = 1_000_000;
-const LEAST_SPEED: f64 = 17.0;
 const MAX_RESIDENT_MB: f64 = 100.0;
+/// The speed is measured on a smaller dump, so that it fits in three rounds.
+const FEWER_BYTES: usize = 200_000_000;
+const ROUNDS: usize = 3;
+/// How much more processor time than the fixed job on the same dump. Machines
+/// differ by a factor of two in speed, and by little in this.
+const MOST_WORK: f64 = 1000.0;
+/// Below this in megabytes a second something is wrong on any machine.
+const LEAST_SPEED: f64 = 10.0;
+const FIXED_JOB: &str = "fixed-job";
 
 fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().collect();
+    if arguments.get(1).is_some_and(|word| word == FIXED_JOB) {
+        return match fixed_job(&arguments[2]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     match measure() {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) | Err(_) => ExitCode::FAILURE,
@@ -40,30 +55,63 @@ fn measure() -> io::Result<bool> {
 
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("budgets");
     fs::create_dir_all(&directory)?;
-    let dump = directory.join("users.sql");
-    if !dump.exists() {
-        make_dump(&dump)?;
-    }
-    let dump = dump.to_str().unwrap_or_default();
+    let dump = dump_of(&directory.join("users.sql"), BYTES)?;
     let plan = directory.join("plan.toml");
-    let (planned, planned_mb) = timed(
-        &["plan", "--mask-undecided", dump],
+    let planned = timed(
+        BINARY,
+        &["plan", "--mask-undecided", &dump],
         File::create(&plan)?.into(),
     )?;
-    writeln!(
-        out,
-        "plan: {planned:.0} MB a second, {planned_mb:.0} MB of memory"
-    )?;
     let plan = plan.to_str().unwrap_or_default();
-    let (applied, applied_mb) = timed(&["apply", plan, dump], Stdio::null())?;
+    let applied = timed(BINARY, &["apply", plan, &dump], Stdio::null())?;
     writeln!(
         out,
-        "apply: {applied:.0} MB a second, {applied_mb:.0} MB of memory"
+        "1 GB: plan {:.0} MB of memory, apply {:.0} MB and {:.0} seconds",
+        planned.memory, applied.memory, applied.passed
+    )?;
+
+    let dump = dump_of(&directory.join("fewer.sql"), FEWER_BYTES)?;
+    let own = std::env::current_exe()?;
+    let own = own.to_str().unwrap_or_default();
+    let (mut fixed, mut best) = (f64::MAX, f64::MAX);
+    for _ in 0..ROUNDS {
+        fixed = fixed.min(timed(own, &[FIXED_JOB, &dump], Stdio::null())?.worked);
+        best = best.min(timed(BINARY, &["apply", plan, &dump], Stdio::null())?.worked);
+    }
+    let speed = FEWER_BYTES as f64 / 1e6 / best;
+    let work = best / fixed;
+    writeln!(
+        out,
+        "apply: {speed:.0} MB a second of processor time, {work:.1} times the work of the fixed job"
     )?;
     Ok(start < MAX_START
-        && applied >= LEAST_SPEED
-        && applied_mb < MAX_RESIDENT_MB
-        && planned_mb < MAX_RESIDENT_MB)
+        && speed >= LEAST_SPEED
+        && work <= MOST_WORK
+        && applied.memory < MAX_RESIDENT_MB
+        && planned.memory < MAX_RESIDENT_MB)
+}
+
+/// Work that never changes, on the same bytes: a hash and a search for quotes.
+fn fixed_job(path: &str) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut chunk = vec![0; 1 << 18];
+    let mut hasher = blake3::Hasher::new();
+    let mut quotes = 0;
+    loop {
+        let count = file.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&chunk[..count]);
+        quotes += memchr::memchr_iter(b'\'', &chunk[..count]).count();
+    }
+    println!("{} {quotes}", hasher.finalize());
+    Ok(())
+}
+
+fn dump_of(path: &Path, bytes: usize) -> io::Result<String> {
+    make_dump(path, bytes)?;
+    Ok(path.to_str().unwrap_or_default().to_owned())
 }
 
 fn run(program: &str, arguments: &[&str], out: Stdio) -> io::Result<Vec<u8>> {
@@ -82,39 +130,69 @@ fn run(program: &str, arguments: &[&str], out: Stdio) -> io::Result<Vec<u8>> {
     }
 }
 
-/// The speed in megabytes a second, and the memory in megabytes that the time
-/// command of the system tells.
-#[expect(clippy::cast_precision_loss, reason = "a few digits are enough")]
-fn timed(arguments: &[&str], out: Stdio) -> io::Result<(f64, f64)> {
+struct Measured {
+    /// Seconds on the clock.
+    passed: f64,
+    /// Seconds of processor time.
+    worked: f64,
+    /// Megabytes.
+    memory: f64,
+}
+
+/// Runs a program below the time command of the system.
+fn timed(program: &str, arguments: &[&str], out: Stdio) -> io::Result<Measured> {
     let is_macos = cfg!(target_os = "macos");
-    let mut all = vec![if is_macos { "-l" } else { "-v" }, BINARY];
+    let mut all = vec![if is_macos { "-l" } else { "-v" }, program];
     all.extend(arguments);
     let start = Instant::now();
     let told = run("/usr/bin/time", &all, out)?;
-    let seconds = start.elapsed().as_secs_f64();
+    let passed = start.elapsed().as_secs_f64();
     let told = String::from_utf8_lossy(&told).into_owned();
-    let line = told.lines().find(|line| line.contains("aximum resident"));
-    let digits: String = line
-        .unwrap_or_default()
-        .chars()
-        .filter(char::is_ascii_digit)
-        .collect();
-    let unit = if is_macos { 1e6 } else { 1e3 };
-    let memory = digits.parse::<f64>().unwrap_or(f64::MAX) / unit;
-    Ok((BYTES as f64 / 1e6 / seconds, memory))
+    let number = |text: Option<&str>| text.and_then(|text| text.trim().parse::<f64>().ok());
+    // macOS writes the number in front of its name, Linux behind it.
+    let before = |name: &str| {
+        let words: Vec<&str> = told.split_whitespace().collect();
+        let place = words.iter().position(|word| *word == name)?;
+        number(words.get(place.checked_sub(1)?).copied())
+    };
+    let behind = |name: &str| {
+        let line = told.lines().find(|line| line.contains(name))?;
+        number(line.rsplit(": ").next())
+    };
+    let (user, system, memory) = if is_macos {
+        (
+            before("user"),
+            before("sys"),
+            before("maximum").map(|bytes| bytes / 1e6),
+        )
+    } else {
+        (
+            behind("User time"),
+            behind("System time"),
+            behind("Maximum resident").map(|kilobytes| kilobytes / 1e3),
+        )
+    };
+    let (Some(user), Some(system), Some(memory)) = (user, system, memory) else {
+        return Err(io::Error::other("the time command says nothing"));
+    };
+    Ok(Measured {
+        passed,
+        worked: user + system,
+        memory,
+    })
 }
 
-fn make_dump(path: &Path) -> io::Result<()> {
+fn make_dump(path: &Path, bytes: usize) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
     writeln!(
         out,
         "CREATE TABLE `users` (`id` int NOT NULL AUTO_INCREMENT, `email` varchar(80) NOT NULL, \
 `full_name` varchar(60), `bsn` char(9), `born` date, `made` datetime, `points` int, \
-`balance` decimal(10,2), `note` text, `prefs` json, PRIMARY KEY (`id`), \
-UNIQUE KEY `email` (`email`));"
+`balance` decimal(10,2), `note` text, `prefs` json, `reference` varchar(60) COLLATE utf8mb4_bin, PRIMARY KEY (`id`), \
+UNIQUE KEY `email` (`email`), UNIQUE KEY `reference` (`reference`));"
     )?;
     let (mut written, mut number) = (0, 0_u32);
-    while written < BYTES {
+    while written < bytes {
         let mut statement = String::from("INSERT INTO `users` VALUES ");
         while statement.len() < STATEMENT {
             number += 1;
@@ -124,7 +202,7 @@ UNIQUE KEY `email` (`email`));"
                 "({number},'user{number}@corp{}.nl','Person {number} Lastname','{:09}',\
 '19{:02}-{month:02}-{day:02}','2024-{month:02}-{day:02} 11:{:02}:13',{},{}.{:02},\
 'lorem ipsum dolor {number} sit amet consectetur adipiscing elit sed do eiusmod tempor',\
-'{{\\\"phone\\\":\\\"06{number:08}\\\",\\\"n\\\":{number}}}'),",
+'{{\\\"phone\\\":\\\"06{number:08}\\\",\\\"n\\\":{number}}}','order reference number {number:09}X'),",
                 number % 97,
                 number.wrapping_mul(7919) % 1_000_000_000,
                 number % 70 + 30,

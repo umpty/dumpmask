@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 use crate::detect;
 use crate::evidence::Evidence;
 use crate::json;
+use crate::mask::Few;
 use crate::shape::Shape;
 use crate::value::Value;
 
@@ -37,6 +38,7 @@ pub(crate) struct Facts {
     /// The lowest and the highest whole number.
     pub(crate) span: Option<(i64, i64)>,
     pub(crate) evidence: Evidence,
+    few: Few,
     pub(crate) paths: BTreeMap<String, Self>,
     /// Whether a key in the JSON is no name, or there are too many of them.
     pub(crate) has_wild_paths: bool,
@@ -78,6 +80,7 @@ impl Facts {
             return;
         }
         self.filled += 1;
+        self.few.add(bytes);
         self.evidence.add(value, shape);
         if matches!(value, Value::Binary(_) | Value::Bits(_)) {
             return;
@@ -138,6 +141,7 @@ impl Facts {
         };
         if !text.is_empty() {
             facts.filled += 1;
+            facts.few.add(text.as_bytes());
             facts.look_at(text.as_bytes());
         }
     }
@@ -170,6 +174,17 @@ impl Facts {
 
     pub(crate) fn is_all_numbers(&self) -> bool {
         self.numbers == self.filled
+    }
+
+    /// Whether a few different values come back again and again.
+    pub(crate) fn is_few(&self) -> bool {
+        self.few.is_few()
+    }
+
+    /// Whether every value is 0 or 1.
+    pub(crate) fn is_flag(&self) -> bool {
+        let is_within = |(least, most)| least >= 0 && most <= 1;
+        self.filled > 0 && self.is_all_numbers() && self.span.is_some_and(is_within)
     }
 
     /// Whether every value is JSON, so that it can be masked by path.

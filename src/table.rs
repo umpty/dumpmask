@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use crate::collation::{self, Collation};
 use crate::error::Result;
+use crate::language::has_unknown;
 use crate::lexer::{Kind, unquote};
 use crate::name::TableName;
 use crate::settings::{Content, Known, Setting, TABLE_SETTINGS, content, names, take_quoted};
@@ -31,6 +32,8 @@ pub(crate) struct Column {
     pub(crate) kind: String,
     pub(crate) shape: Shape,
     pub(crate) collation: Collation,
+    /// The name of the collation, as far as the dump says it.
+    pub(crate) compares_by: String,
     pub(crate) is_nullable: bool,
     pub(crate) is_counter: bool,
     /// Whether the server fills it in.
@@ -69,6 +72,8 @@ pub(crate) struct Code {
     pub(crate) kind: CodeKind,
     /// The columns whose values it is about.
     pub(crate) columns: Vec<String>,
+    /// The parts with words that a server has to know.
+    expressions: Vec<Range<usize>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,9 +179,11 @@ impl Table {
         }
         let charset = table.options(&mut cursor)?;
         for (column, pending) in table.columns.iter_mut().zip(pending) {
-            column.collation = pending.collation(&charset);
+            column.compares_by = pending.collation(&charset);
+            column.collation = Collation::new(&column.compares_by);
         }
         table.trace(statement, computed);
+        table.look_for_words(statement);
         Ok(table)
     }
 
@@ -237,7 +244,28 @@ impl Table {
                 content: content.unwrap_or(Content::Text),
                 kind: CodeKind::UniqueExpression,
                 columns: sources,
+                expressions: parts,
             });
+        }
+    }
+
+    /// Code with a word that is neither of a server nor the name of a column
+    /// can hold anything.
+    fn look_for_words(&mut self, statement: &Statement) {
+        let is_column =
+            |word: &[u8]| std::str::from_utf8(word).is_ok_and(|word| self.column(word).is_some());
+        let is_strange: Vec<bool> = self
+            .code
+            .iter()
+            .map(|code| {
+                let mut parts = code.expressions.iter();
+                parts.any(|part| has_unknown(statement, part, is_column))
+            })
+            .collect();
+        for (code, is_strange) in self.code.iter_mut().zip(is_strange) {
+            if is_strange {
+                code.content = Content::Text;
+            }
         }
     }
 
@@ -391,6 +419,7 @@ impl Table {
                 content,
                 kind: CodeKind::Other,
                 columns: vec![],
+                expressions: parts,
             });
         }
         self.keys.push(key);
@@ -460,6 +489,7 @@ impl Table {
             content: Content::Text,
             kind: CodeKind::Other,
             columns: vec![],
+            expressions: vec![],
         });
         Ok(())
     }
@@ -535,6 +565,7 @@ impl Table {
             content: content(cursor.statement, &expression),
             kind: CodeKind::Check,
             columns: self.mentioned(cursor.statement, &expression),
+            expressions: vec![expression],
         });
         Ok(false)
     }
@@ -585,6 +616,7 @@ impl Table {
             kind: kind.clone(),
             shape: Shape::Unknown,
             collation: Collation::new(""),
+            compares_by: String::new(),
             is_nullable: true,
             is_counter: false,
             is_computed: false,
@@ -707,6 +739,7 @@ impl Table {
             content: content(cursor.statement, &range),
             kind: CodeKind::Other,
             columns: vec![],
+            expressions: vec![range.clone()],
             range,
         });
         Ok(())
@@ -738,6 +771,7 @@ impl Table {
             content: content(cursor.statement, &range),
             kind: CodeKind::Other,
             columns: vec![],
+            expressions: vec![range],
         });
         Ok(())
     }
@@ -810,27 +844,27 @@ impl Table {
                 CodeKind::Partitions
             },
             columns: self.mentioned(statement, &range),
+            expressions: vec![],
             range,
         });
     }
 }
 
 impl Pending {
-    fn collation(&self, table: &Charset) -> Collation {
+    fn collation(&self, table: &Charset) -> String {
         let (charset, collation) = if self.charset.is_some() || self.collation.is_some() {
             (&self.charset, &self.collation)
         } else {
             (&table.name, &table.collation)
         };
         // Servers leave out the collation that a character set has by itself.
-        let name = match (collation, charset.as_deref()) {
+        match (collation, charset.as_deref()) {
             (Some(collation), _) => collation.clone(),
             (None, Some("latin1")) => "latin1_swedish_ci".to_owned(),
             (None, Some("latin5")) => "latin5_turkish_ci".to_owned(),
             (None, Some(charset)) => format!("{charset}_general_ci"),
             (None, None) => String::new(),
-        };
-        Collation::new(&name)
+        }
     }
 }
 

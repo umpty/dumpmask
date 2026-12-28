@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use crate::error::{Error, Result};
+use crate::language::kind_of;
 use crate::lexer::{Kind, Quoting, Token, unquote};
 use crate::name::TableName;
 use crate::value::{Value, from_hexadecimal};
@@ -139,8 +140,10 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn unexpected(&self) -> Error {
-        self.statement
-            .error("this statement has a form that dumpmask does not know")
+        self.statement.error(format!(
+            "this {}statement has a form that dumpmask does not know",
+            kind_of(self.statement)
+        ))
     }
 
     /// An identifier, quoted or not.

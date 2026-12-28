@@ -28,12 +28,23 @@ enum Letters {
 }
 
 /// Which capitals outside `A` to `Z` equal their small letters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Capitals {
     None,
     /// Those that are equal in all one-byte character sets.
     Shared,
     All,
+}
+
+/// Which letters with an accent equal the ones without.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accents {
+    Count,
+    /// Those on which `latin1` and the character sets of Unicode agree.
+    Shared,
+    /// Those of `latin1_swedish_ci`, where `ü` is a `y`.
+    Swedish,
+    Ignored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +53,11 @@ pub(crate) struct Collation {
     capitals: Capitals,
     /// Whether a letter with an accent never equals the one without.
     counts_accents: bool,
-    /// Whether a letter with an accent equals the one without.
-    folds_accents: bool,
+    accents: Accents,
+    /// The places in [`APART`] of small letters whose capital is another one.
+    apart: [bool; APART.len()],
+    /// Whether a capital never equals its small letter.
+    counts_case: bool,
     /// Two letters that count as one, unless only the second is a capital.
     pairs: &'static [&'static str],
 }
@@ -75,6 +89,14 @@ const WITHOUT_ACCENTS: &[&str] = &[
     "0900_ai_ci",
     "uca1400_ai_ci",
     "uca1400_nopad_ai_ci",
+];
+
+/// All letters that are apart from their capital in some collation.
+const APART: [char; 3] = ['i', 'j', 't'];
+/// The letters that some language has in a pair or in another place.
+const UNSURE_LETTERS: &[u8] = b"hijmntuvy";
+const UNSURE_PAIRS: &[&str] = &[
+    "aa", "ch", "cs", "dz", "gy", "lj", "ll", "ly", "nj", "ny", "sz", "ty", "zs",
 ];
 
 const CHARSETS: &[&str] = &[
@@ -137,13 +159,82 @@ impl Collation {
         } else {
             Capitals::Shared
         };
+        let accents = if is_unicode && WITHOUT_ACCENTS.contains(&rest) {
+            Accents::Ignored
+        } else if charset == "latin1" && matches!(rest, "swedish_ci" | "swedish_nopad_ci") {
+            Accents::Swedish
+        } else {
+            Accents::Count
+        };
         Self {
             pairs,
             letters,
             capitals,
             counts_accents,
-            folds_accents: is_unicode && WITHOUT_ACCENTS.contains(&rest),
+            accents,
+            apart: APART.map(|letter| letters == Letters::Apart(letter)),
+            counts_case: name.is_empty() || has(&["bin", "cs", "binary"]),
         }
+    }
+
+    /// One rule for columns that are joined, each with whether it has a unique
+    /// key. It calls equal what the join does, as long as no key breaks.
+    pub(crate) fn of_group(members: &[(Self, bool)]) -> Self {
+        let Some((first, _)) = members.first() else {
+            return Self::new("");
+        };
+        let all = || members.iter().map(|(collation, _)| *collation);
+        let strict = || {
+            let is_strict = |(collation, is_unique): &&(Self, bool)| {
+                *is_unique || collation.counts_accents || collation.counts_case
+            };
+            members
+                .iter()
+                .filter(is_strict)
+                .map(|(collation, _)| *collation)
+        };
+        if all().all(|collation| collation == *first) {
+            return *first;
+        }
+        let has = |accents| all().any(|collation| collation.accents == accents);
+        let accents = if strict().any(|collation| collation.accents == Accents::Count) {
+            Accents::Count
+        } else if has(Accents::Ignored)
+            && strict().all(|collation| collation.accents == Accents::Ignored)
+        {
+            Accents::Ignored
+        } else if has(Accents::Ignored) || has(Accents::Swedish) {
+            Accents::Shared
+        } else {
+            Accents::Count
+        };
+        let capitals = strict().map(|collation| collation.capitals).min();
+        let capitals = capitals.or_else(|| all().map(|collation| collation.capitals).max());
+        let is_same = |other: Self| other.letters == first.letters && other.pairs == first.pairs;
+        let (letters, pairs) = if all().all(is_same) {
+            (first.letters, first.pairs)
+        } else {
+            (Letters::Without(UNSURE_LETTERS), UNSURE_PAIRS)
+        };
+        Self {
+            letters,
+            pairs,
+            accents,
+            capitals: capitals.unwrap_or(Capitals::None),
+            apart: std::array::from_fn(|place| all().any(|collation| collation.apart[place])),
+            counts_accents: all().any(|collation| collation.counts_accents),
+            counts_case: all().any(|collation| collation.counts_case),
+        }
+    }
+
+    /// Whether two values can differ in their capitals only.
+    pub(crate) fn counts_case(self) -> bool {
+        self.counts_case
+    }
+
+    /// Whether it ignores more than what all collations ignore.
+    pub(crate) fn ignores_spelling(self) -> bool {
+        self.accents != Accents::Count || (!self.counts_case && self.capitals == Capitals::All)
     }
 
     /// How many letters of the alphabet there are.
@@ -180,11 +271,7 @@ impl Collation {
     /// The place of a letter in the alphabet, or `None` for a character that
     /// is no plain letter to this collation.
     pub(crate) fn place(self, character: char) -> Option<u32> {
-        let character = if self.folds_accents {
-            without_accent(character)
-        } else {
-            character
-        };
+        let character = self.plain(character);
         if !character.is_ascii_alphabetic() {
             return None;
         }
@@ -230,11 +317,14 @@ impl Collation {
     /// A character as it is compared, without its case. Asked for what other
     /// collations agree on, it is the same in nearly all of them.
     pub(crate) fn lower(self, character: char, is_agreed: bool) -> char {
-        match character {
-            'I' if self.is_apart(character) => '\u{131}',
-            '\u{130}' if self.letters == Letters::Apart('i') && !self.counts_accents => 'i',
-            // A character that no text has.
-            _ if self.is_apart(character) => '\u{e000}',
+        let is_letter = |letter: &char| letter.to_ascii_uppercase() == character;
+        let apart = APART.iter().position(is_letter);
+        match (character, apart.filter(|place| self.apart[*place])) {
+            ('I', Some(_)) => '\u{131}',
+            // Characters that no text has.
+            (_, Some(1)) => '\u{e000}',
+            (_, Some(_)) => '\u{e002}',
+            ('\u{130}', _) if self.apart[0] && !self.counts_accents => 'i',
             _ => {
                 let has_small = match self.capitals {
                     _ if character.is_ascii() => true,
@@ -253,10 +343,18 @@ impl Collation {
 
     /// The same without accents, where the collation ignores them.
     pub(crate) fn plain(self, character: char) -> char {
-        if self.folds_accents {
-            without_accent(character)
-        } else {
-            character
+        let is_shared = matches!(character,
+            '\u{c0}'..='\u{c3}' | '\u{c7}'..='\u{cf}' | '\u{d1}'..='\u{d5}'
+            | '\u{d9}'..='\u{db}' | '\u{e0}'..='\u{e3}' | '\u{e7}'..='\u{ef}'
+            | '\u{f1}'..='\u{f5}' | '\u{f9}'..='\u{fb}');
+        match (self.accents, character) {
+            (Accents::Count, _) => character,
+            (Accents::Swedish, '\u{fc}' | '\u{fd}') => 'y',
+            (Accents::Swedish, '\u{dc}' | '\u{dd}') => 'Y',
+            (Accents::Swedish, '\u{f0}') => 'd',
+            (Accents::Swedish, '\u{d0}') => 'D',
+            (Accents::Shared | Accents::Swedish, _) if !is_shared => character,
+            _ => without_accent(character),
         }
     }
 }
@@ -333,6 +431,47 @@ mod tests {
     }
 
     #[test]
+    fn one_rule_for_a_group_breaks_no_key() {
+        let group = |members: &[(&str, bool)]| {
+            let members: Vec<_> = members
+                .iter()
+                .map(|(name, is_unique)| (Collation::new(name), *is_unique))
+                .collect();
+            Collation::of_group(&members)
+        };
+        let plain = |collation: Collation| {
+            let letters = "\u{e9}\u{fc}\u{17e}".chars();
+            letters
+                .map(|letter| collation.plain(letter))
+                .collect::<String>()
+        };
+        let unicode = "utf8mb4_0900_ai_ci";
+        let swedish = "latin1_swedish_ci";
+        assert_eq!(plain(group(&[(unicode, true), (swedish, false)])), "euz");
+        assert_eq!(
+            plain(group(&[(swedish, true), (unicode, true)])),
+            "e\u{fc}\u{17e}"
+        );
+        assert_eq!(
+            plain(group(&[(swedish, true), (swedish, false)])),
+            "ey\u{17e}"
+        );
+        assert_eq!(
+            plain(group(&[(unicode, false), ("utf8mb4_bin", false)])),
+            "\u{e9}\u{fc}\u{17e}"
+        );
+        let mixed = group(&[(unicode, true), ("utf8mb4_lt_0900_ai_ci", true)]);
+        assert_eq!(mixed.place('y'), None);
+        assert!(mixed.has_gaps());
+        let apart = group(&[(unicode, false), (swedish, true)]);
+        assert_eq!(apart.lower('\u{160}', false), '\u{160}');
+        let cyrillic = group(&[(unicode, false), ("cp866_general_ci", true)]);
+        assert_ne!(cyrillic.lower('J', false), 'j');
+        assert_eq!(cyrillic.lower('T', false), 't');
+        assert_eq!(group(&[]), Collation::new(""));
+    }
+
+    #[test]
     fn folds_what_the_collation_ignores() {
         let place = |name, character| Collation::new(name).place(character);
         assert_eq!(place("utf8mb4_0900_ai_ci", '\u{e9}'), Some(4));
@@ -341,7 +480,7 @@ mod tests {
             "utf8mb4_0900_as_ci",
             "utf8mb4_bin",
             "utf8mb4_sv_0900_ai_ci",
-            "latin1_swedish_ci",
+            "latin1_general_ci",
         ] {
             assert_eq!(place(name, '\u{e9}'), None, "{name}");
         }

@@ -45,7 +45,8 @@ Decisions for a column:
   keep         copy the values. When some look like data of a person, apply
                stops. \"keep email\" allows it for one kind: email, phone, iban,
                card, json, php or binary
-  follow a.b   the same as column b of table a, so that equal values stay equal
+  follow a.b   the same as column b of table a, so that what the server calls
+               equal stays equal, also with another accent
   computed     the server fills it in
   null, empty  no value, or an empty one that the type allows
   text         invented words, at least 15 letters and otherwise as long. In an
@@ -53,16 +54,23 @@ Decisions for a column:
   name, first-name, last-name, email, phone, iban, ip
                an invented one. email uses example.com, phone the unused country
                code 999, iban valid check digits
-  number       another number with as many digits
+  number       another number with as many digits. A zero stays zero
   code         other letters for letters, other digits for digits, and other
                bytes in a binary column. The rest of the value stays
+  number or same, code or same
+               for a column with a few different values. With number and code no
+               value stays what it is, so who knows that a column holds 1 and 2
+               can tell that a 2 was a 1. Here a value can stay by chance, a zero
+               can change, and nothing follows from what stands there
   date         a moment within a year of the real one, also for a number of
                seconds or milliseconds since 1970
-  random       for ENUM, SET, BIT and flags, by chance for each row
+  random       by chance for each row, so that rows with the same value differ:
+               one from the list of an ENUM or SET, any bits, or 0 or 1 in a
+               column with whole numbers
 
 A table with \"*\" = \"empty\" loses its rows, one with \"*\" = \"drop\" is left out.
 A column with JSON can have a table with a decision for each path. A view,
-trigger, routine, event or check is \"keep\" or \"drop\".
+trigger, routine, event, library or check is \"keep\" or \"drop\".
 
 Example:
   mariadb-dump shop | dumpmask plan > plan.toml";

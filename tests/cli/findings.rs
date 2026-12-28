@@ -149,6 +149,7 @@ fn notices_phone_numbers_as_people_write_them() {
 #[test]
 fn an_old_plan_does_not_keep_something_else() {
     let old = "CREATE TABLE t (id INT, s ENUM('new','gold'), d VARCHAR(20) DEFAULT 'none');
+INSERT INTO t VALUES (7,'new','none');
 CREATE VIEW v AS SELECT 'a longer text' AS x;
 ";
     let plan = plan_with(old, &[])
@@ -158,7 +159,7 @@ CREATE VIEW v AS SELECT 'a longer text' AS x;
         .replace("= \"code\"", "= \"keep\"");
     let run = apply_file(&plan, old);
     assert_eq!(run.code, Some(0), "{}", run.err);
-    assert!(!run.err.contains("not seen"), "{}", run.err);
+    assert!(!run.err.contains("unnoticed"), "{}", run.err);
     for (before, after, name) in [
         ("id INT", "id VARCHAR(40)", "t.id"),
         ("'gold'", "'gold','Jan Jansen'", "t.s"),
@@ -206,7 +207,7 @@ CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY, level VARCHAR(20) DEFAULT
 CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT, state VARCHAR(20), CONSTRAINT f FOREIGN KEY (user_id) REFERENCES users (id));
 INSERT INTO users VALUES (1,'gold','{\\\"Jan_Jansen\\\":{\\\"a\\\":\\\"b\\\"}}','x');
 CREATE VIEW v AS SELECT 'something' AS x;
-CREATE VIEW w AS SELECT id FROM users;
+CREATE VIEW w AS SELECT `id` FROM `users`;
 -- Dump completed
 ";
     let plan =
@@ -221,14 +222,14 @@ CREATE VIEW w AS SELECT id FROM users;
   view v
   names of keys in JSON: users: p
 IN DOUBT:
-  not seen when the plan was made: ";
+  the plan does not say what these were, so a change goes unnoticed: ";
     assert!(run.err.starts_with(expected), "{}", run.err);
     let rest = run.err.split("\n\n").nth(1).unwrap();
     let expected = "Done: 1 row in 2 tables
 Counters and what refers to them, copied:
   orders: id, user_id
   users: id
-Code with at most short texts, copied: default users.level, view w
+Copied, with no text of more than two letters: default users.level, view w
 Left out: 2 comments
 ";
     assert_eq!(rest, expected);
@@ -275,18 +276,20 @@ CREATE VIEW g AS SELECT `f`(`t`.`id`) AS `x` FROM `t`;
 CREATE TRIGGER r BEFORE INSERT ON `t` FOR EACH ROW SET NEW.id = 1;
 ";
     let plan = plan_with(dump, &["--mask-undecided"]);
-    for title in ["view v", "view w", "view z", "function f", "view g"] {
+    for title in [
+        "view v",
+        "view w",
+        "view z",
+        "function f",
+        "view g",
+        "trigger r",
+    ] {
         assert!(
             plan.contains(&format!("\"{title}\" = \"drop\"")),
             "{title}: {plan}"
         );
     }
-    for title in ["view y", "trigger r"] {
-        assert!(
-            plan.contains(&format!("\"{title}\" = \"keep\"")),
-            "{title}: {plan}"
-        );
-    }
+    assert!(plan.contains("\"view y\" = \"keep\""), "{plan}");
     assert_eq!(apply_file(&plan, dump).code, Some(0));
     let kept = plan.replace("\"view w\" = \"drop\"", "\"view w\" = \"keep\"");
     assert!(

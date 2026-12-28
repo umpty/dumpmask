@@ -12,7 +12,7 @@ use crate::evidence::Evidence;
 use crate::json::{self, Leaf};
 use crate::mask::{Masker, Use, renamed_member};
 use crate::name::{ColumnName, TableName, plain};
-use crate::plan::{Choice, ColumnPlan, Extent, toml_text};
+use crate::plan::{Choice, ColumnPlan, Compared, Extent, Rule, toml_text};
 use crate::settings::Content;
 use crate::shape::Shape;
 use crate::statement::{Edits, Statement};
@@ -100,6 +100,7 @@ impl<W: Write> Applier<'_, W> {
         let accepted = match self.plan.code.get(&code.title) {
             Some(Choice::Drop) if code.can_drop => {
                 self.report.dropped_code.push(plain(&code.title));
+                self.note_mark(&code.title, |_| true);
                 return Ok(false);
             }
             Some(Choice::Drop) => {
@@ -145,6 +146,13 @@ impl<W: Write> Applier<'_, W> {
         match self.plan.root(&table.column(column)).ok()?.1 {
             ColumnPlan::Whole(decision) => Some(decision),
             ColumnPlan::Paths(_) => None,
+        }
+    }
+
+    /// Remembers a mark in the plan for something that is not copied.
+    fn note_mark(&mut self, title: &str, is_hash: impl Fn(&str) -> bool) {
+        if self.plan.seen.get(title).is_some_and(|seen| is_hash(seen)) {
+            self.report.stale.push(plain(title));
         }
     }
 
@@ -305,13 +313,18 @@ impl<W: Write> Applier<'_, W> {
         let is_unique = table.has_unique(&column.name);
         let is_followed = self.plan.followed.contains(root);
         let scope = self.key.scope(&scope_name(mask, &root.to_string()));
+        let name = table.name.column(&column.name).folded();
+        let rule = self.rule_for(&name, root, column, is_unique, is_followed)?;
+        // Only a unique key needs invented texts to differ. The parent of a
+        // foreign key has one, and other masks exchange letters one by one.
+        let is_text = matches!(column.shape, Shape::Text(_)) && mask.is_shared();
         let mut masker = Masker::new(
             mask,
             column.shape.clone(),
             scope,
-            column.collation,
+            rule.collation,
             Use {
-                is_distinct: is_unique || is_followed,
+                is_distinct: is_unique || (is_followed && (rule.is_unique || !is_text)),
                 is_linked: is_followed,
             },
         );
@@ -338,7 +351,6 @@ impl<W: Write> Applier<'_, W> {
                     .collect();
                 edits.push((range.clone(), names.join(",").into_bytes()));
             } else {
-                let name = table.name.column(&column.name).folded();
                 let seen = self.plan.salt.column(&name.to_string(), column);
                 self.check_seen(&name.to_string(), &seen)?;
                 self.report
@@ -349,10 +361,56 @@ impl<W: Write> Applier<'_, W> {
                 self.look_at_definition(&name, column, &[]);
             }
         }
+        if column.members.is_none() || mask == Mask::Text {
+            self.note_mark(&name.to_string(), |seen| seen.contains(' '));
+        }
         if has_rows && mask == Mask::Text && column.shape == Shape::Json {
             self.name_keys(&table.name.column(&column.name).folded());
         }
         Ok(Action::Mask(Box::new(masker)))
+    }
+
+    /// How a column compares, or the group that it follows.
+    fn rule_for(
+        &mut self,
+        name: &ColumnName,
+        root: &ColumnName,
+        column: &Column,
+        is_unique: bool,
+        is_followed: bool,
+    ) -> Outcome<Rule> {
+        let own = Rule {
+            collation: column.collation,
+            is_unique: is_unique || is_followed,
+        };
+        if !is_followed || !matches!(column.shape, Shape::Text(_)) {
+            return Ok(own);
+        }
+        let now = Compared {
+            by: column.compares_by.clone(),
+            is_unique,
+        };
+        if let Some(rule) = self.plan.rules.get(root) {
+            if self.plan.collations.get(&name.to_string()) == Some(&now) {
+                return Ok(*rule);
+            }
+            return Err(format!(
+                "follows others, and does not compare as it did when the plan was made: make the plan again, or write {} = {} under [collations]",
+                toml_text(&name.to_string()),
+                toml_text(&now.to_string())
+            ));
+        }
+        // Without the help of the plan all have to compare in the same way.
+        let first = self.first_rules.entry(root.clone()).or_insert(own);
+        if first.collation == own.collation {
+            Ok(own)
+        } else {
+            Err(format!(
+                "follows a column that compares in another way, and the plan does not say how: make the plan again, or write {} = {} and one line for each of the others under [collations]",
+                toml_text(&name.to_string()),
+                toml_text(&now.to_string())
+            ))
+        }
     }
 
     /// Checks that a reference holds after both sides are masked.

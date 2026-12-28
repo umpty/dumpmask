@@ -5,8 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
 use crate::apply::describe;
+use crate::decision::Mask;
 use crate::detect::Finding;
 use crate::evidence::Evidence;
+use crate::mask::{Masker, Spellings};
 use crate::name::{TableName, plain};
 use crate::script::Server;
 
@@ -20,7 +22,6 @@ pub(crate) struct Report {
     pub(crate) comments: usize,
     pub(crate) definers: usize,
     pub(crate) server: BTreeMap<Server, usize>,
-    pub(crate) keeps_server: bool,
     /// Columns that somebody chose to copy.
     pub(crate) chosen: ByTable,
     /// Counters of the server, and the columns that refer to them.
@@ -29,13 +30,16 @@ pub(crate) struct Report {
     pub(crate) unseen: Vec<String>,
     /// Code with texts that was copied.
     pub(crate) code: Vec<String>,
-    /// Code without texts of more than two letters, and settings.
+    /// Views and parts of definitions without texts of more than two letters,
+    /// and sequences.
     pub(crate) plain_code: Vec<String>,
     /// Columns with JSON whose keys stay.
     pub(crate) keys: ByTable,
     pub(crate) emptied: Vec<String>,
     pub(crate) dropped_tables: BTreeSet<TableName>,
     pub(crate) dropped_code: Vec<String>,
+    /// What has a mark in the plan that nothing needs any more.
+    pub(crate) stale: Vec<String>,
     /// Tables of the plan that the dump does not have.
     pub(crate) absent: Vec<String>,
     pub(crate) doubts: Vec<String>,
@@ -51,6 +55,31 @@ impl Report {
 
     pub(crate) fn problems(&self) -> &[String] {
         &self.problems
+    }
+
+    /// Says what a mask could not hide or keep together.
+    pub(crate) fn doubt_masker(&mut self, name: &str, masker: &Masker) {
+        let name = plain(name);
+        match masker.spellings() {
+            Spellings::Apart => self.doubts.push(format!(
+                "{name}: some values differ only by an accent or a capital that the server ignores, and are no longer equal. A column that is joined with this one needs \"follow {name}\""
+            )),
+            Spellings::Unsure => self.doubts.push(format!(
+                "{name}: some values may differ only by an accent, and are then no longer equal. There were too many to tell. A column that is joined with this one needs \"follow {name}\""
+            )),
+            Spellings::Same | Spellings::Counting(_) => {}
+        }
+        if masker.changes_all() && masker.few.is_few() {
+            let word = masker.mask.word();
+            let zero = if masker.mask == Mask::Number {
+                ", and a zero stays zero"
+            } else {
+                ""
+            };
+            self.doubts.push(format!(
+                "{name}: only a few different values, and none stays the same with {word}{zero}. Who knows them can tell which is which: write \"{word} or same\""
+            ));
+        }
     }
 
     pub(crate) fn look_at(&mut self, name: &str, evidence: &Evidence, accepted: &[Finding]) {
@@ -98,7 +127,10 @@ impl Report {
             }
             if !self.unseen.is_empty() {
                 let names = self.unseen.join(", ");
-                writeln!(out, "  not seen when the plan was made: {names}")?;
+                writeln!(
+                    out,
+                    "  the plan does not say what these were, so a change goes unnoticed: {names}"
+                )?;
             }
         }
         if !is_quiet || !is_sure {
@@ -162,14 +194,17 @@ impl Display for Report {
                 .map(|table| format!("table {}", plain(&table.to_string()))),
         );
         left_out.extend(self.dropped_code.iter().cloned());
-        let mut copied = self.plain_code.clone();
-        if self.keeps_server {
-            copied.push("statements about the server".to_owned());
-        }
         for (title, names) in [
-            ("Code with at most short texts, copied", &copied),
+            (
+                "Copied, with no text of more than two letters",
+                &self.plain_code,
+            ),
             ("Left out", &left_out),
             ("In the plan and not in the dump", &self.absent),
+            (
+                "The plan has marks of what is not copied. They can confirm a guess, so remove their lines under [seen] before you share the plan",
+                &self.stale,
+            ),
         ] {
             if !names.is_empty() {
                 writeln!(out, "{title}: {}", names.join(", "))?;

@@ -1,6 +1,8 @@
 //! Runs the program as a user does.
 
 mod apply;
+mod equality;
+mod findings;
 mod plan;
 mod refusals;
 mod usage;

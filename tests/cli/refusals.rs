@@ -7,11 +7,8 @@ fn refuses(plan: &str, dump: &str, reason: &str) {
     let run = apply(plan, dump);
     assert_eq!(run.code, Some(1), "{plan}\n{dump}\n{}", run.err);
     assert!(run.err.contains(reason), "{reason} not in {}", run.err);
-    assert!(
-        !run.err.contains("Jansen") && !run.out.contains("Jansen"),
-        "{}",
-        run.err
-    );
+    assert!(!run.err.contains("Jansen"), "{}", run.err);
+    assert_eq!(run.out, "", "a run that stops writes nothing");
 }
 
 #[test]
@@ -82,7 +79,6 @@ fn refuses_a_kept_column_with_data_of_a_person() {
     );
     let plan = "[tables.t]\na = \"keep\"\nb = \"keep\"\n";
     refuses(plan, &dump, "card numbers");
-    refuses(plan, &dump, "written already, with these values: remove it");
     let place = Place::new();
     let plan = place.file(
         "plan.toml",
@@ -95,7 +91,6 @@ fn refuses_a_kept_column_with_data_of_a_person() {
     );
     assert_eq!(run.code, Some(1));
     assert_eq!(place.names(), ["plan.toml"]);
-    assert!(!run.err.contains("written already"), "{}", run.err);
 }
 
 #[test]
@@ -136,9 +131,9 @@ fn refuses_masks_that_break_the_table() {
             "text",
             "only its first characters",
         ),
-        ("a VARCHAR(20) UNIQUE", "email", "too short for email"),
+        ("a VARCHAR(26) UNIQUE", "email", "too short for email"),
         ("a VARCHAR(12)", "email", "too short for email"),
-        ("a VARCHAR(12) UNIQUE", "text", "too short for text"),
+        ("a VARCHAR(14) UNIQUE", "text", "too short for text"),
         ("a VARCHAR(12)", "phone", "too short for phone"),
         ("a INT AS (b + 1)", "number", "write \"computed\""),
         ("a INT", "computed", "\"computed\" does not fit"),
@@ -299,7 +294,7 @@ fn refuses_a_dump_without_what_the_plan_has() {
     let run = apply(plan, &whole);
     assert_eq!(run.code, Some(0));
     assert!(
-        run.err.contains("in the plan and not in the dump: u"),
+        run.err.contains("In the plan and not in the dump: u"),
         "{}",
         run.err
     );

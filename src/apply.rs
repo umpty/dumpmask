@@ -1,6 +1,6 @@
 //! Writes a dump again with the decisions of a plan.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 
 use crate::decision::{Decision, Mask};
@@ -15,6 +15,7 @@ use crate::plan::{Choice, ColumnPlan, Extent, Plan};
 use crate::report::Report;
 use crate::script::{About, Insert, Item, Meaning, Raw, Routine, Rows, Script, Server};
 use crate::secret::Key;
+use crate::settings::Content;
 use crate::shape::Shape;
 use crate::statement::{Edits, Statement};
 use crate::value::Value;
@@ -28,6 +29,7 @@ pub(crate) struct Ready {
 pub(crate) struct ReadyColumn {
     pub(crate) name: String,
     pub(crate) shape: Shape,
+    pub(crate) is_counter: bool,
     pub(crate) action: Action,
     pub(crate) evidence: Evidence,
     pub(crate) inside: BTreeSet<Finding>,
@@ -78,7 +80,7 @@ pub(crate) fn apply(input: impl Read, plan: &Plan, key: &Key, out: impl Write) -
     if !has_tail {
         applier
             .report
-            .notes
+            .doubts
             .push("the dump does not say whether it is complete, as one with comments does".into());
     }
     applier.finish(has_tail)
@@ -135,7 +137,7 @@ impl<W: Write> Applier<'_, W> {
             Meaning::Structure { comments, about } => {
                 for about in &about {
                     if let About::Sequence(title) = about {
-                        self.report.kept.push(plain(title));
+                        self.report.plain_code.push(plain(title));
                     }
                 }
                 if !self.plan.keeps_comments {
@@ -183,7 +185,7 @@ impl<W: Write> Applier<'_, W> {
                 return Ok(None);
             }
             Some(Choice::Keep(accepted)) => accepted.as_slice(),
-            _ if routine.is_harmless => &[],
+            _ if routine.content < Content::Text => &[],
             _ => {
                 return Err(statement.error(format!(
                     "the plan has no decision for {}",
@@ -191,16 +193,35 @@ impl<W: Write> Applier<'_, W> {
                 )));
             }
         };
-        let mut edits = Edits::new();
-        let mut whole = 0..statement.raw.len();
-        if let Some(definer) = &routine.definer {
-            whole.start = definer.end;
-            if !self.plan.keeps_definers {
-                self.report.definers += 1;
-                edits.push((definer.clone(), vec![]));
+        for used in &routine.uses {
+            let about = [
+                About::Table(used.clone()),
+                About::Code(format!("view {used}")),
+                About::Code(format!("function {used}")),
+            ];
+            if about.iter().any(|about| self.drops(about)) {
+                return Err(statement.error(format!(
+                    "{} needs {}, which is left out: drop it as well",
+                    plain(&routine.title),
+                    plain(&used.to_string())
+                )));
             }
         }
-        self.keep_code(statement, &routine.title, &whole, accepted);
+        let mut edits = Edits::new();
+        if let Some(definer) = &routine.definer
+            && !self.plan.keeps_definers
+        {
+            self.report.definers += 1;
+            edits.push((definer.clone(), vec![]));
+        }
+        self.keep_code(
+            statement,
+            &routine.title,
+            &routine.range,
+            routine.content,
+            accepted,
+        )
+        .map_err(|problem| statement.error(problem))?;
         Ok(Some(edits))
     }
 
@@ -210,8 +231,11 @@ impl<W: Write> Applier<'_, W> {
         statement: &Statement,
         title: &str,
         range: &std::ops::Range<usize>,
+        content: Content,
         accepted: &[Finding],
-    ) {
+    ) -> std::result::Result<(), String> {
+        let mark = self.plan.salt.mark(title, statement.bytes(range));
+        self.check_seen(title, &mark)?;
         let mut evidence = Evidence::default();
         for token in statement.within(range) {
             let bytes = statement.bytes(&token.range);
@@ -223,8 +247,13 @@ impl<W: Write> Applier<'_, W> {
                 _ => {}
             }
         }
-        self.report.kept.push(plain(title));
+        if content < Content::Text {
+            self.report.plain_code.push(plain(title));
+        } else {
+            self.report.code.push(plain(title));
+        }
         self.report.look_at(title, &evidence, accepted);
+        Ok(())
     }
 
     fn insert<R: Read>(
@@ -263,7 +292,13 @@ impl<W: Write> Applier<'_, W> {
                     statement.error("these rows name a column that the table does not have")
                 })?,
         };
-        self.write(&statement.raw)?;
+        let mut edits = Edits::new();
+        if !self.plan.keeps_comments {
+            self.inner_comments(statement, &mut edits);
+        }
+        let mut head = vec![];
+        statement.write(edits, &mut head);
+        self.write(&head)?;
         self.line_ends = 0;
         let mut writer = RowWriter {
             table: &mut ready,
@@ -286,11 +321,18 @@ impl<W: Write> Applier<'_, W> {
             (self.plan.keeps_definers, "definers"),
         ] {
             if is_kept {
-                self.report.kept.push(what.to_owned());
+                self.report.code.push(what.to_owned());
             }
         }
         let mut tables: Vec<Ready> = std::mem::take(&mut self.tables).into_values().collect();
         tables.sort_by(|one, other| one.name.cmp(&other.name));
+        let counters: HashSet<ColumnName> = tables
+            .iter()
+            .flat_map(|table| {
+                let counters = table.columns.iter().filter(|column| column.is_counter);
+                counters.map(|column| table.name.column(&column.name).folded())
+            })
+            .collect();
         for table in &tables {
             self.report.tables += 1;
             if !table.has_rows {
@@ -298,7 +340,7 @@ impl<W: Write> Applier<'_, W> {
             }
             for column in &table.columns {
                 let name = table.name.column(&column.name).folded();
-                self.finish_column(&name, column)?;
+                self.finish_column(&name, column, &counters)?;
             }
         }
         let dropped = &self.report.dropped_tables;
@@ -323,13 +365,27 @@ impl<W: Write> Applier<'_, W> {
         Ok(self.report)
     }
 
-    fn finish_column(&mut self, name: &ColumnName, column: &ReadyColumn) -> Result<()> {
+    fn finish_column(
+        &mut self,
+        name: &ColumnName,
+        column: &ReadyColumn,
+        counters: &HashSet<ColumnName>,
+    ) -> Result<()> {
         match &column.action {
             Action::Keep => {
-                let accepted = match self.plan.root(name) {
-                    Ok((_, ColumnPlan::Whole(Decision::Keep(accepted)))) => accepted.as_slice(),
-                    _ => return Ok(()),
+                let Ok((root, ColumnPlan::Whole(Decision::Keep(accepted)))) = self.plan.root(name)
+                else {
+                    return Ok(());
                 };
+                let place = if counters.contains(&root) {
+                    &mut self.report.counters
+                } else {
+                    &mut self.report.chosen
+                };
+                place
+                    .entry(name.table.clone())
+                    .or_default()
+                    .push(plain(&name.column));
                 self.report
                     .look_at(&name.to_string(), &column.evidence, accepted);
             }

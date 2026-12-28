@@ -132,21 +132,33 @@ impl Scope {
         hasher
     }
 
+    /// The place of one thing in an order of all of them that only the key
+    /// tells. Here one can stay in its place, or two would always change.
+    pub(crate) fn place_in_order(&self, place: u32, count: u32) -> u32 {
+        let mut dice = Dice::new(self.round(ROUNDS, b"order").finalize_xof());
+        swapped(place, count, |last| dice.below(last + 1))
+    }
+
     /// The place of a digit after a shuffle of all digits below the radix that
     /// leaves none in its place, by the algorithm of Sattolo.
     fn shuffled(&self, digit: u32, radix: u32, context: &[u8]) -> u32 {
         let mut dice = Dice::new(self.round(ROUNDS, context).finalize_xof());
-        let mut place = digit;
-        for last in (1..radix).rev() {
-            let other = dice.below(last);
-            if place == last {
-                place = other;
-            } else if place == other {
-                place = last;
-            }
-        }
-        place
+        swapped(digit, radix, |last| dice.below(last))
     }
+}
+
+/// Follows one place through the swaps of a shuffle.
+fn swapped(place: u32, count: u32, mut other: impl FnMut(u32) -> u32) -> u32 {
+    let mut place = place;
+    for last in (1..count).rev() {
+        let other = other(last);
+        if place == last {
+            place = other;
+        } else if place == other {
+            place = last;
+        }
+    }
+    place
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

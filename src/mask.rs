@@ -1,10 +1,9 @@
 //! Turns one value into an invented one that fits its column.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use unicode_normalization::UnicodeNormalization;
-use unicode_normalization::char::is_combining_mark;
-
+use crate::collation::Collation;
 use crate::date::{self, Range};
 use crate::decision::Mask;
 use crate::detect;
@@ -18,27 +17,29 @@ const EMAIL_DOMAIN: &str = "@example.com";
 /// A country code that no country has.
 const PHONE_START: &str = "+999";
 const PHONE_DIGITS: std::ops::RangeInclusive<usize> = 6..=11;
-/// Below this many characters two mail addresses are soon the same.
-const SHORTEST_TAG: usize = 4;
-/// Servers read numbers in JSON as doubles.
-const JSON_EXPONENT: i32 = 308;
+/// Below this many letters two values soon become the same one.
+pub(crate) const SHORTEST_TAG: usize = 9;
 const HEXADECIMAL_LENGTHS: [usize; 3] = [32, 40, 64];
 
-/// How exactly a column compares its values.
+/// What the values of a column have to do for others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Comparison {
-    /// Case and accents make no difference.
-    Folded,
-    Exact,
+pub(crate) struct Use {
+    /// Two different values may never become the same one.
+    pub(crate) is_distinct: bool,
+    /// Another column has the same values, so what the server calls equal has
+    /// to stay equal.
+    pub(crate) is_linked: bool,
 }
 
 pub(crate) struct Masker {
     pub(crate) mask: Mask,
     shape: Shape,
     scope: Scope,
-    comparison: Comparison,
-    /// Whether two different values may never become the same one.
-    is_distinct: bool,
+    collation: Collation,
+    use_as: Use,
+    /// Short or shortened values that were invented, with what they were made
+    /// of, both as hashes. They could clash by chance, and that would show here.
+    seen: HashMap<u64, u64>,
     rows: u64,
     /// The longest whole number that was replaced.
     pub(crate) most_digits: usize,
@@ -49,15 +50,16 @@ impl Masker {
         mask: Mask,
         shape: Shape,
         scope: Scope,
-        comparison: Comparison,
-        is_distinct: bool,
+        collation: Collation,
+        use_as: Use,
     ) -> Self {
         Self {
             mask,
             shape,
             scope,
-            comparison,
-            is_distinct,
+            collation,
+            use_as,
+            seen: HashMap::new(),
             rows: 0,
             most_digits: 0,
         }
@@ -74,22 +76,17 @@ impl Masker {
     /// Says why invented values cannot fit the column.
     pub(crate) fn too_short(&self) -> Option<&'static str> {
         let (needed, what) = match self.mask {
-            Mask::Email if self.is_distinct => (
-                words::TAG_LENGTH + EMAIL_DOMAIN.len(),
-                "is too short for email without clashes, use code",
-            ),
             Mask::Email => (
-                SHORTEST_TAG + EMAIL_DOMAIN.len(),
+                words::TAG_LENGTH + EMAIL_DOMAIN.len(),
                 "is too short for email, use code",
             ),
             Mask::Phone => (
                 PHONE_START.len() + PHONE_DIGITS.end(),
                 "is too short for phone, use code",
             ),
-            Mask::Text if self.is_distinct => (
-                words::TAG_LENGTH,
-                "is too short for text without clashes, use code",
-            ),
+            Mask::Text if matches!(self.shape, Shape::Text(_) | Shape::Binary(_)) => {
+                (words::TAG_LENGTH, "is too short for text, use code")
+            }
             _ => (0, ""),
         };
         (self.room() < needed).then_some(what)
@@ -135,8 +132,8 @@ impl Masker {
                     sign.to_owned() + &self.permute_number(digits, number, limit),
                 ))
             }
-            Shape::Decimal => self.decimal(value, i32::MAX),
-            Shape::Float { largest_exponent } => self.decimal(value, *largest_exponent),
+            Shape::Decimal => self.decimal(value, None),
+            Shape::Float { largest } => self.decimal(value, Some(*largest)),
             Shape::Bit(length) => {
                 let mut dice = self.chance();
                 Ok(Value::Bits(
@@ -172,7 +169,9 @@ impl Masker {
             | Shape::Inet6
             | Shape::Geometry(_)
             | Shape::Vector
-            | Shape::Unknown => Ok(Value::Text(self.text(value.bytes()).into_bytes())),
+            | Shape::Unknown => self
+                .text(value.bytes())
+                .map(|text| Value::Text(text.into_bytes())),
         }
     }
 
@@ -203,7 +202,7 @@ impl Masker {
         {
             return Ok(date::shift_number(number, i64::MAX, &self.scope).to_string());
         }
-        let moved = self.decimal(&Value::Number(text.into()), JSON_EXPONENT)?;
+        let moved = self.decimal(&Value::Number(text.into()), Some(f64::MAX))?;
         Ok(String::from_utf8_lossy(moved.bytes()).into_owned())
     }
 
@@ -236,14 +235,16 @@ impl Masker {
     fn permute_number(&self, digits: &str, number: u64, limit: u64) -> String {
         let mut moved = digits.to_owned();
         loop {
-            moved = permute_digits(&moved, &self.scope);
+            moved = permute_digits(&moved, Last::Any, &self.scope);
             if number > limit || moved.parse::<u64>().is_ok_and(|moved| moved <= limit) {
                 return moved;
             }
         }
     }
 
-    fn decimal(&self, value: &Value, largest_exponent: i32) -> Result<Value, &'static str> {
+    /// Replaces the digits of a number and keeps its sign, point and exponent.
+    /// A number with a largest exponent is no larger than its type allows.
+    fn decimal(&self, value: &Value, largest: Option<f64>) -> Result<Value, &'static str> {
         let wrong = "is not the number that its type asks for";
         let text = std::str::from_utf8(value.bytes()).map_err(|_| wrong)?;
         let (mantissa, exponent) = match text.find(['e', 'E']) {
@@ -251,23 +252,26 @@ impl Masker {
             None => (text, ""),
         };
         let is_number = |character: char| character.is_ascii_digit() || "+-.".contains(character);
-        if !mantissa.contains(|character: char| character.is_ascii_digit())
-            || !mantissa.chars().all(is_number)
-        {
+        let real: f64 = text.parse().map_err(|_| wrong)?;
+        if !mantissa.chars().all(is_number) {
             return Err(wrong);
         }
-        let mut moved = permute_digits(mantissa, &self.scope);
-        let power: i32 = if exponent.is_empty() {
-            0
+        // 1.5 and 1.50 are the same number, so the last digit of a fraction
+        // does not become a zero where the server writes none.
+        let last = if largest.is_some() && mantissa.contains('.') {
+            Last::NotZero
         } else {
-            exponent[1..].parse().map_err(|_| wrong)?
+            Last::Any
         };
-        if power >= largest_exponent
-            && let Some(first) = moved.find(|character: char| matches!(character, '1'..='9'))
-        {
-            moved.replace_range(first..=first, "1");
+        let mut moved = mantissa.to_owned();
+        loop {
+            moved = permute_digits(&moved, last, &self.scope);
+            let invented = moved.clone() + exponent;
+            let fits = |number: f64| largest.is_none_or(|largest| number.abs() <= largest);
+            if !fits(real) || invented.parse().is_ok_and(fits) {
+                return Ok(like(value, invented));
+            }
         }
-        Ok(like(value, moved + exponent))
     }
 
     fn member(&self, value: &[u8], members: &[Vec<u8>]) -> Result<Vec<u8>, &'static str> {
@@ -276,13 +280,21 @@ impl Masker {
         }
         let place = members
             .iter()
-            .position(|member| member.eq_ignore_ascii_case(value))
+            .position(|member| member == value)
+            .or_else(|| {
+                members
+                    .iter()
+                    .position(|member| member.eq_ignore_ascii_case(value))
+            })
             .ok_or("is not in the list of its type")?;
         if self.mask == Mask::Random {
             let sides = u32::try_from(members.len()).unwrap_or(1);
             return Ok(members[self.chance().below(sides) as usize].clone());
         }
-        Ok(renamed_member(place).into_bytes())
+        // The order of the real list is no secret, so the new names have another.
+        let place = u32::try_from(place).unwrap_or(0);
+        let count = u32::try_from(members.len()).unwrap_or(1);
+        Ok(renamed_member(self.scope.place_in_order(place, count) as usize).into_bytes())
     }
 
     fn members(&self, value: &[u8], members: &[Vec<u8>]) -> Result<Vec<u8>, &'static str> {
@@ -297,57 +309,54 @@ impl Masker {
         Ok(renamed?.join(&b','))
     }
 
-    pub(crate) fn text(&self, value: &[u8]) -> String {
+    pub(crate) fn text(&mut self, value: &[u8]) -> Result<String, &'static str> {
         if value.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
-        let seed = self.seed(value);
-        let mut dice = self.scope.dice(&seed);
-        match self.mask {
-            Mask::Name => {
-                self.fitting(words::first_name(&mut dice) + " " + &words::last_name(&mut dice))
-            }
-            Mask::FirstName => self.fitting(words::first_name(&mut dice)),
-            Mask::LastName => self.fitting(words::last_name(&mut dice)),
-            Mask::Email => {
-                let length = (self.room() - EMAIL_DOMAIN.len()).min(words::TAG_LENGTH);
-                words::tag(&mut dice, length) + EMAIL_DOMAIN
-            }
-            Mask::Phone => {
-                let digits: Vec<u8> = value.iter().copied().filter(u8::is_ascii_digit).collect();
-                let mut dice = self
-                    .scope
-                    .dice(if digits.is_empty() { &seed } else { &digits });
-                let length = digits
-                    .len()
-                    .saturating_sub(3)
-                    .clamp(*PHONE_DIGITS.start(), *PHONE_DIGITS.end());
-                let digits = (0..length).filter_map(|_| char::from_digit(dice.below(10), 10));
-                PHONE_START.chars().chain(digits).collect()
-            }
-            Mask::Iban if detect::is_iban(value) => self.account(value),
-            Mask::Ip => match std::str::from_utf8(value).unwrap_or("").parse() {
-                Ok(address) => self.address(address, &mut dice),
-                Err(_) => self.code(value),
-            },
-            Mask::Date => std::str::from_utf8(value)
-                .ok()
-                .and_then(|text| date::shift(text, Range::Any, &self.scope))
-                .unwrap_or_else(|| self.code(value)),
-            Mask::Iban | Mask::Number | Mask::Code => self.code(value),
-            _ => {
-                let length = std::str::from_utf8(value)
-                    .map_or(value.len(), |text| text.chars().count())
-                    .min(self.room());
-                let mut text = String::new();
-                if self.is_distinct {
-                    text = words::tag(&mut dice, words::TAG_LENGTH);
+        let text = match std::str::from_utf8(value) {
+            Ok(text) => text.to_owned(),
+            Err(_) => value.iter().copied().map(char::from).collect(),
+        };
+        let spelled = self.spelled(&text, self.use_as.is_linked);
+        let mut dice = self.scope.dice(spelled.seed.as_bytes());
+        Ok(match self.mask {
+            Mask::Name | Mask::FirstName | Mask::LastName => loop {
+                let name = match self.mask {
+                    Mask::FirstName => words::first_name(&mut dice),
+                    Mask::LastName => words::last_name(&mut dice),
+                    _ => words::first_name(&mut dice) + " " + &words::last_name(&mut dice),
+                };
+                // A name on the list is not invented for somebody who has it.
+                if !name.eq_ignore_ascii_case(text.trim_end()) {
+                    break self.fitting(name);
                 }
-                let length = length.max(text.len());
-                words::fill(&mut text, length, &mut dice);
-                text
+            },
+            Mask::Email => {
+                let tag = words::tag(&mut dice, words::TAG_LENGTH);
+                let tag = self.capitals(tag, &spelled, value)?;
+                self.with_spaces(tag + EMAIL_DOMAIN, &spelled)?
             }
-        }
+            Mask::Phone => self.phone(&text, &mut dice),
+            Mask::Iban if detect::is_iban(value) => self.account(&text),
+            Mask::Ip => match text.parse() {
+                Ok(address) => self.address(address, &mut dice),
+                Err(_) if self.use_as.is_distinct => return Err("is no IP address"),
+                Err(_) => self.code(&text)?,
+            },
+            Mask::Date => match date::shift(&text, Range::Any, &self.scope) {
+                Some(moved) => moved,
+                None if self.use_as.is_distinct => return Err("is no date"),
+                None => self.code(&text)?,
+            },
+            Mask::Iban | Mask::Number | Mask::Code => self.code(&text)?,
+            _ => {
+                let tag = words::tag(&mut dice, words::TAG_LENGTH);
+                let mut invented = self.capitals(tag, &spelled, value)?;
+                let length = (text.chars().count() - spelled.spaces).min(self.room());
+                words::fill(&mut invented, length.max(words::TAG_LENGTH), &mut dice);
+                self.with_spaces(invented, &spelled)?
+            }
+        })
     }
 
     fn fitting(&self, mut text: String) -> String {
@@ -355,73 +364,198 @@ impl Masker {
         text
     }
 
-    /// The bytes that decide the invented value. Values that the column calls
-    /// equal have the same ones.
-    fn seed(&self, value: &[u8]) -> Vec<u8> {
-        let folded = fold(value);
-        if self.comparison == Comparison::Exact && folded != value {
-            return value.to_vec();
+    /// Takes a text apart into what every collation without case compares, and
+    /// the rest of its spelling.
+    fn spelled(&self, text: &str, is_linked: bool) -> Spelled {
+        let trimmed = text.trim_end_matches(' ');
+        let mut spelled = Spelled {
+            seed: String::with_capacity(trimmed.len()),
+            capitals: vec![],
+            spaces: text.len() - trimmed.len(),
+            has_split_pair: false,
+        };
+        let mut before = ' ';
+        for character in trimmed.chars() {
+            let small = self.collation.lower(character, !is_linked);
+            if self.collation.splits_pair(before, character) {
+                spelled.has_split_pair = true;
+                spelled.seed.push(SPLIT);
+            }
+            before = character;
+            if character.is_alphabetic() {
+                spelled.capitals.push(small != character);
+            }
+            spelled.seed.push(if is_linked {
+                self.collation.plain(small)
+            } else {
+                small
+            });
         }
-        folded
+        spelled
+    }
+
+    /// Writes capitals where the real value has them. So values that differ in
+    /// case only stay different where case counts, and equal where it does not.
+    fn capitals(
+        &mut self,
+        tag: String,
+        spelled: &Spelled,
+        value: &[u8],
+    ) -> Result<String, &'static str> {
+        let Some(last) = spelled.capitals.iter().rposition(|is_capital| *is_capital) else {
+            return Ok(tag);
+        };
+        let is_capital: Vec<bool> = if last < tag.len() {
+            spelled.capitals.clone()
+        } else {
+            let pattern: Vec<u8> = spelled.capitals.iter().copied().map(u8::from).collect();
+            let mut dice = self.scope.dice(&pattern);
+            std::iter::once(true)
+                .chain((1..tag.len()).map(|_| dice.bit() == 1))
+                .collect()
+        };
+        let is_shortened = last >= tag.len();
+        let written: String = tag
+            .chars()
+            .enumerate()
+            .map(|(place, letter)| {
+                if is_capital.get(place) == Some(&true) {
+                    letter.to_ascii_uppercase()
+                } else {
+                    letter
+                }
+            })
+            .collect();
+        if is_shortened {
+            self.no_clash(&written, value)?;
+        }
+        Ok(written)
+    }
+
+    /// Puts the spaces back that the real value ends with. Some collations
+    /// count them.
+    fn with_spaces(&self, mut text: String, spelled: &Spelled) -> Result<String, &'static str> {
+        let room = self.room().saturating_sub(text.len());
+        if room < spelled.spaces && self.use_as.is_distinct {
+            return Err("ends with more spaces than fit behind an invented one, use code");
+        }
+        text.extend(std::iter::repeat_n(' ', spelled.spaces.min(room)));
+        Ok(text)
+    }
+
+    /// Remembers a value that could be the same as another one by chance, and
+    /// stops when it is.
+    fn no_clash(&mut self, invented: &str, value: &[u8]) -> Result<(), &'static str> {
+        if !self.use_as.is_distinct {
+            return Ok(());
+        }
+        let hash = |bytes: &[u8]| {
+            let mut dice = self.scope.dice(bytes);
+            u64::from(dice.below(u32::MAX)) << 32 | u64::from(dice.below(u32::MAX))
+        };
+        let (key, source) = (hash(invented.as_bytes()), hash(value));
+        match self.seen.insert(key, source) {
+            Some(other) if other != source => {
+                Err("got the same invented value as another one, use text or null")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn phone(&self, text: &str, dice: &mut Dice) -> String {
+        let digits: Vec<u8> = text.bytes().filter(u8::is_ascii_digit).collect();
+        let mut by_digits = self.scope.dice(&digits);
+        let dice = if digits.is_empty() {
+            dice
+        } else {
+            &mut by_digits
+        };
+        let length = digits
+            .len()
+            .saturating_sub(3)
+            .clamp(*PHONE_DIGITS.start(), *PHONE_DIGITS.end());
+        let digits = (0..length).filter_map(|_| char::from_digit(dice.below(10), 10));
+        PHONE_START.chars().chain(digits).collect()
     }
 
     /// Replaces letters by letters and digits by digits. Different values stay
     /// different.
-    fn code(&self, value: &[u8]) -> String {
-        let text: String = match std::str::from_utf8(value) {
-            Ok(text) => text.to_owned(),
-            Err(_) => value.iter().copied().map(char::from).collect(),
-        };
+    fn code(&mut self, text: &str) -> Result<String, &'static str> {
+        let trimmed = text.trim_end_matches(' ');
+        let collation = self.collation;
+        let is_foreign =
+            |character: char| !is_sign(character) && collation.place(character).is_none();
+        let is_strange = trimmed.contains(is_foreign) || self.spelled(trimmed, true).has_split_pair;
+        if self.use_as.is_distinct && is_strange {
+            return self.foreign_code(trimmed, &text[trimmed.len()..]);
+        }
+        Ok(self.plain_code(trimmed) + &text[trimmed.len()..])
+    }
+
+    /// Invents a text for one with letters that have no order among those of
+    /// the alphabet, so that they cannot be exchanged one by one.
+    fn foreign_code(&mut self, text: &str, spaces: &str) -> Result<String, &'static str> {
+        let mut spelled = self.spelled(text, true);
+        let mut room = self.room().saturating_sub(spaces.len());
+        let mut end = spaces;
+        if room < SHORTEST_TAG {
+            // No place for the spaces, and they can be what makes it differ.
+            spelled.seed.push_str(spaces);
+            room = self.room();
+            end = "";
+        }
+        if room < SHORTEST_TAG {
+            return Err(
+                "has letters that others cannot take the place of, and is too short for an invented text, use null",
+            );
+        }
+        let mut dice = self.scope.dice(spelled.seed.as_bytes());
+        let tag = words::tag(&mut dice, room.min(words::TAG_LENGTH));
+        if tag.len() < words::TAG_LENGTH {
+            self.no_clash(&tag, spelled.seed.as_bytes())?;
+        }
+        Ok(self.capitals(tag, &spelled, text.as_bytes())? + end)
+    }
+
+    fn plain_code(&self, text: &str) -> String {
         if text.bytes().all(|byte| byte.is_ascii_digit()) {
-            return permute_digits(&text, &self.scope);
+            return permute_digits(text, Last::Any, &self.scope);
         }
-        if is_hexadecimal(&text) {
-            return self.hexadecimal(&text);
+        if is_hexadecimal(text) {
+            return self.hexadecimal(text);
         }
-        let mut letters = Vec::new();
+        let mut dice = self.scope.dice(self.spelled(text, true).seed.as_bytes());
+        let collation = self.collation;
         let (mut digits, mut radix, mut context) = (vec![], vec![], vec![]);
         for character in text.chars() {
             if let Some(digit) = character.to_digit(10) {
                 digits.push(digit);
                 radix.push(10);
-                letters.push(b'0');
-            } else if let Some(letter) = self.letter(character) {
-                digits.push(u32::from(letter - b'a'));
-                radix.push(26);
-                letters.push(if character.is_uppercase() { b'A' } else { b'a' });
-            } else if character.is_ascii() {
-                letters.push(0);
-                context.extend_from_slice(character.to_string().as_bytes());
+            } else if let Some(place) = collation.place(character) {
+                digits.push(place);
+                radix.push(collation.letters());
+            } else if is_sign(character) {
+                context.push(character as u8);
             } else {
-                letters.push(b'?');
-                context.extend_from_slice(character.to_string().as_bytes());
+                context.push(b'?');
             }
         }
-        let mut dice = self.scope.dice(&self.seed(value));
         self.scope.permute(&mut digits, &radix, &context);
         let mut digits = digits.into_iter();
+        let mut next = || digits.next().unwrap_or(0);
         text.chars()
-            .zip(letters)
-            .map(|(character, letter)| match letter {
-                0 => character,
-                b'?' => char::from(b'a' + dice.below(26).to_le_bytes()[0]),
-                first => char::from(first + digits.next().unwrap_or(0).to_le_bytes()[0]),
+            .map(|character| {
+                if character.is_ascii_digit() {
+                    char::from_digit(next(), 10).unwrap_or('0')
+                } else if collation.place(character).is_some() {
+                    collation.letter(next(), character.is_uppercase())
+                } else if is_sign(character) {
+                    character
+                } else {
+                    char::from(b'a' + dice.below(26).to_le_bytes()[0])
+                }
             })
             .collect()
-    }
-
-    /// The plain letter that a character counts as.
-    fn letter(&self, character: char) -> Option<u8> {
-        if character.is_ascii_alphabetic() {
-            return Some(character.to_ascii_lowercase() as u8);
-        }
-        if character.is_ascii() || self.comparison == Comparison::Exact {
-            return None;
-        }
-        match fold(character.to_string().as_bytes())[..] {
-            [letter] if letter.is_ascii_lowercase() => Some(letter),
-            _ => None,
-        }
     }
 
     fn hexadecimal(&self, text: &str) -> String {
@@ -448,24 +582,26 @@ impl Masker {
             .collect()
     }
 
-    /// Invents a bank account of the same country with valid check digits.
-    fn account(&self, value: &[u8]) -> String {
-        let plain: Vec<u8> = value
-            .iter()
-            .filter(|byte| **byte != b' ')
-            .map(u8::to_ascii_uppercase)
+    /// Invents a bank account of the same country with valid check digits, with
+    /// spaces and small letters where the real one has them.
+    fn account(&self, text: &str) -> String {
+        let plain: String = text
+            .chars()
+            .filter(|character| *character != ' ')
+            .map(|character| character.to_ascii_uppercase())
             .collect();
-        let mut account = plain[..2].to_vec();
-        account.extend_from_slice(b"00");
-        account.extend_from_slice(self.code(&plain[4..]).as_bytes());
-        let check = 98 - detect::iban_remainder(&account);
-        account.splice(2..4, format!("{check:02}").into_bytes());
-        let mut account = account.into_iter();
-        value
-            .iter()
-            .map(|byte| match byte {
-                b' ' => ' ',
-                _ => char::from(account.next().unwrap_or(b'0')),
+        let rest = self.plain_code(&plain[4..]);
+        let account = plain[..2].to_owned() + "00" + &rest;
+        let check = 98 - detect::iban_remainder(account.as_bytes());
+        let account = format!("{}{check:02}{rest}", &plain[..2]);
+        let mut account = account.chars();
+        text.chars()
+            .map(|character| match character {
+                ' ' => ' ',
+                _ if character.is_ascii_lowercase() => {
+                    account.next().unwrap_or('0').to_ascii_lowercase()
+                }
+                _ => account.next().unwrap_or('0'),
             })
             .collect()
     }
@@ -489,6 +625,26 @@ impl Masker {
     }
 }
 
+/// Whether a character stays in a code: a digit counts here, because it has a
+/// place of its own.
+fn is_sign(character: char) -> bool {
+    character.is_ascii() && !character.is_ascii_alphabetic()
+}
+
+/// Stands between two letters that are not the pair that they look like. No
+/// text has this character.
+const SPLIT: char = '\u{e001}';
+
+/// The parts of a text that decide what is invented for it.
+struct Spelled {
+    seed: String,
+    /// For each letter whether it is a capital.
+    capitals: Vec<bool>,
+    /// How many spaces it ends with.
+    spaces: usize,
+    has_split_pair: bool,
+}
+
 /// What the member of a list is called after `text`.
 pub(crate) fn renamed_member(place: usize) -> String {
     format!("value{}", place + 1)
@@ -508,9 +664,16 @@ fn like(value: &Value, text: String) -> Value {
     }
 }
 
+/// Whether the last digit of a number may become a zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Any,
+    NotZero,
+}
+
 /// Replaces the digits of a number. Zeros in front stay, and the digit after
 /// them does not become a zero.
-fn permute_digits(text: &str, scope: &Scope) -> String {
+fn permute_digits(text: &str, last: Last, scope: &Scope) -> String {
     let first = text.find(|character: char| matches!(character, '1'..='9'));
     let Some(first) = first else {
         return text.to_owned();
@@ -523,7 +686,13 @@ fn permute_digits(text: &str, scope: &Scope) -> String {
     let mut radix = vec![10; digits.len()];
     digits[0] -= 1;
     radix[0] = 9;
-    scope.permute(&mut digits, &radix, b"digits");
+    let end = digits.len() - 1;
+    let shift = u32::from(last == Last::NotZero && end > 0 && digits[end] != 0);
+    digits[end] -= shift;
+    radix[end] -= shift;
+    let context: &[u8] = if shift == 0 { b"digits" } else { b"fraction" };
+    scope.permute(&mut digits, &radix, context);
+    digits[end] += shift;
     digits[0] += 1;
     let mut digits = digits.into_iter();
     let moved = rest.chars().map(|character| {
@@ -550,23 +719,4 @@ fn is_hexadecimal(text: &str) -> bool {
             .iter()
             .all(|place| text.as_bytes()[*place] == b'-');
     !has_both && (text.len() == digits || is_uuid)
-}
-
-/// Removes what most collations ignore: case, accents and spaces at the end.
-fn fold(value: &[u8]) -> Vec<u8> {
-    if value.is_ascii() {
-        let mut folded = value.to_ascii_lowercase();
-        folded.truncate(folded.trim_ascii_end().len());
-        return folded;
-    }
-    match std::str::from_utf8(value) {
-        Ok(text) => text
-            .trim_end_matches(' ')
-            .nfkd()
-            .filter(|character| !is_combining_mark(*character))
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-            .into_bytes(),
-        Err(_) => value.to_vec(),
-    }
 }

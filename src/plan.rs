@@ -8,10 +8,13 @@ use toml::{Table as Toml, Value as TomlValue};
 use crate::decision::{Decision, Mask};
 use crate::detect::Finding;
 use crate::name::{ColumnName, TableName, plain};
+use crate::seen::Salt;
 
 pub(crate) const VERSION: i64 = 1;
 /// The name that stands for all rows of a table.
 pub(crate) const ROWS: &str = "*";
+/// The name under which the salt of the marks stands.
+pub(crate) const SALT: &str = "salt";
 const DECIDE: &str = "DECIDE";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,13 +47,15 @@ pub(crate) struct TablePlan {
     pub(crate) columns: HashMap<String, ColumnPlan>,
 }
 
-#[derive(Debug)]
 pub(crate) struct Plan {
     pub(crate) keeps_comments: bool,
     pub(crate) keeps_definers: bool,
     pub(crate) keeps_server: bool,
     pub(crate) code: BTreeMap<String, Choice>,
     pub(crate) tables: BTreeMap<TableName, TablePlan>,
+    /// What the plan was made for, by name. Empty when it was written by hand.
+    pub(crate) seen: HashMap<String, String>,
+    pub(crate) salt: Salt,
     /// The columns that others follow.
     pub(crate) followed: HashSet<ColumnName>,
 }
@@ -90,6 +95,8 @@ impl Plan {
             keeps_server: false,
             code: BTreeMap::new(),
             tables: BTreeMap::new(),
+            seen: HashMap::new(),
+            salt: Salt::read(""),
             followed: HashSet::new(),
         };
         if toml.get("version") != Some(&TomlValue::Integer(VERSION)) {
@@ -100,6 +107,7 @@ impl Plan {
                 ("version", _) => {}
                 ("settings", TomlValue::Table(settings)) => plan.settings(settings, &mut problems),
                 ("code", TomlValue::Table(code)) => plan.code(code, &mut problems),
+                ("seen", TomlValue::Table(seen)) => plan.read_seen(seen, &mut problems),
                 ("tables", TomlValue::Table(tables)) => plan.tables(tables, &mut problems),
                 _ => problems.push(format!("the plan has an unknown part: {}", plain(key))),
             }
@@ -128,6 +136,16 @@ impl Plan {
                 "definers" => self.keeps_definers = keeps,
                 "server" => self.keeps_server = keeps,
                 _ => problems.push(format!("the plan has an unknown setting: {}", plain(key))),
+            }
+        }
+    }
+
+    fn read_seen(&mut self, seen: &Toml, problems: &mut Vec<String>) {
+        for (title, value) in seen {
+            match value.as_str() {
+                Some(salt) if title == SALT => self.salt = Salt::read(salt),
+                Some(text) => _ = self.seen.insert(title.clone(), text.to_owned()),
+                None => problems.push(format!("{}: write what was seen", plain(title))),
             }
         }
     }
@@ -418,7 +436,7 @@ user_id = "follow users.id"
                 "left out",
             ),
         ] {
-            let error = Plan::parse(text).unwrap_err();
+            let error = Plan::parse(text).err().unwrap();
             assert!(error.contains(problem), "{text}: {error}");
         }
     }

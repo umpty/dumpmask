@@ -1,7 +1,7 @@
 //! What a column can hold.
 
 /// The type of a column, as far as an invented value has to fit it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Shape {
     /// The largest and the lowest number, without its sign.
     Integer {
@@ -11,7 +11,7 @@ pub(crate) enum Shape {
     },
     Decimal,
     Float {
-        largest_exponent: i32,
+        largest: f64,
     },
     Bit(u32),
     Date,
@@ -70,11 +70,9 @@ impl Shape {
             "bigint" => integer(64),
             "decimal" | "numeric" => Self::Decimal,
             "float" => Self::Float {
-                largest_exponent: 38,
+                largest: f64::from(f32::MAX),
             },
-            "double" | "real" => Self::Float {
-                largest_exponent: 308,
-            },
+            "double" | "real" => Self::Float { largest: f64::MAX },
             "bit" => Self::Bit(first.and_then(|bits| u32::try_from(bits).ok()).unwrap_or(1)),
             "date" => Self::Date,
             "datetime" => Self::DateTime,

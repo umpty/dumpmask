@@ -12,13 +12,13 @@ use crate::lexer::{Kind, unquote};
 use crate::mask::Masker;
 use crate::name::{ColumnName, TableName, plain};
 use crate::plan::{Choice, ColumnPlan, Extent, Plan, Rule};
+use crate::references::Names;
 use crate::report::Report;
 use crate::script::{About, Insert, Item, Meaning, Raw, Routine, Rows, Script, Server};
 use crate::secret::Key;
 use crate::settings::Content;
 use crate::shape::Shape;
 use crate::statement::{Edits, Statement};
-use crate::survey::is_named_as_reference;
 use crate::value::Value;
 
 pub(crate) struct Ready {
@@ -362,6 +362,11 @@ impl<W: Write> Applier<'_, W> {
                 counters.map(|column| table.name.column(&column.name).folded())
             })
             .collect();
+        let mut names = Names::default();
+        for table in &tables {
+            let columns = table.columns.iter().map(|column| column.name.as_str());
+            names.add(&table.name, columns);
+        }
         let followed: HashSet<ColumnName> = tables
             .iter()
             .filter(|table| table.has_rows)
@@ -383,7 +388,7 @@ impl<W: Write> Applier<'_, W> {
             }
             for column in &table.columns {
                 let name = table.name.column(&column.name).folded();
-                self.finish_column(&name, column, &counters, &followed)?;
+                self.finish_column(&name, column, &counters, (&followed, &names))?;
             }
         }
         let dropped = &self.report.dropped_tables;
@@ -413,7 +418,7 @@ impl<W: Write> Applier<'_, W> {
         name: &ColumnName,
         column: &ReadyColumn,
         counters: &HashSet<ColumnName>,
-        followed: &HashSet<ColumnName>,
+        (followed, names): (&HashSet<ColumnName>, &Names),
     ) -> Result<()> {
         match &column.action {
             Action::Keep => {
@@ -462,7 +467,7 @@ impl<W: Write> Applier<'_, W> {
                 let (root, _) = self.plan.root(name).map_err(Error::Refused)?;
                 if root == *name
                     && !followed.contains(name)
-                    && is_named_as_reference(&column.name, &column.shape)
+                    && names.is_reference(&name.table, &column.name, &column.shape)
                 {
                     self.report.doubts.push(format!(
                         "{}: named like a reference, but masked on its own. A join through it finds fewer rows unless it follows the column that it refers to",

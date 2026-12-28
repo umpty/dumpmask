@@ -17,6 +17,7 @@ mod name;
 mod output;
 mod plan;
 mod prepare;
+mod references;
 mod report;
 mod script;
 mod secret;

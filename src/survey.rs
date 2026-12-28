@@ -13,6 +13,7 @@ use crate::mask::{MOST_SEEN, Masker, SHORTEST_TAG, Use};
 use crate::name::{ColumnName, TableName, plain};
 use crate::plan::{Compared, ROWS, SALT, VERSION, toml_key, toml_text};
 use crate::prepare::check_mask;
+use crate::references::{Names, is_quantity, words_of};
 use crate::script::{Insert, Item, Meaning, Raw, Routine, Rows, Script, Server};
 use crate::secret::Key;
 use crate::seen::Salt;
@@ -20,6 +21,7 @@ use crate::settings::Content;
 use crate::shape::Shape;
 use crate::statement::Statement;
 use crate::table::{Code, CodeKind, Column, Table};
+use crate::words::TAG_LENGTH;
 
 const DECIDE: &str = "DECIDE";
 /// Databases with the accounts and settings of the server itself.
@@ -39,6 +41,8 @@ pub(crate) struct Survey {
     pub(crate) undecided: usize,
     /// Columns that are named like a reference to a table nobody can tell.
     pub(crate) loose: Vec<String>,
+    /// Whole numbers that are masked without a relation to any other column.
+    pub(crate) alone: Vec<String>,
 }
 
 struct Seen {
@@ -93,7 +97,13 @@ pub(crate) fn survey(input: impl Read, undecided: Undecided) -> Result<Survey> {
         ));
     }
     reader.leave_out_users(undecided);
+    let mut names = Names::default();
+    for seen in &reader.tables {
+        let columns = seen.table.columns.iter().map(|column| column.name.as_str());
+        names.add(&seen.table.name, columns);
+    }
     let proposal = Proposal {
+        names,
         roots: roots(&reader.tables),
         tables: &reader.tables,
         undecided,
@@ -402,6 +412,7 @@ fn roots(tables: &[Seen]) -> HashMap<ColumnName, ColumnName> {
 
 struct Proposal<'a> {
     tables: &'a [Seen],
+    names: Names,
     roots: HashMap<ColumnName, ColumnName>,
     undecided: Undecided,
 }
@@ -537,6 +548,7 @@ impl Proposal<'_> {
             columns: 0,
             undecided: 0,
             loose: vec![],
+            alone: vec![],
         };
         let out = &mut survey.toml;
         _ = writeln!(
@@ -577,20 +589,25 @@ impl Proposal<'_> {
                     survey.loose.push(plain(&name));
                 }
             }
-            let mut plain_lines: Vec<(&Line, u8)> = lines
+            let mut plain_lines: Vec<(&Line, &Column)> = lines
                 .iter()
                 .zip(&seen.table.columns)
                 .filter(|(line, _)| line.paths.is_empty())
-                .map(|(line, column)| (line, column.shape.rank()))
                 .collect();
-            plain_lines.sort_by_key(|(line, rank)| {
+            plain_lines.sort_by_key(|(line, column)| {
                 if line.decision == DECIDE {
-                    (0, *rank)
+                    (0, column.shape.rank())
                 } else {
                     (1, 0)
                 }
             });
-            for (line, _) in plain_lines {
+            for (line, column) in plain_lines {
+                let is_number = matches!(line.decision.as_str(), "number" | "number or same");
+                if is_number && matches!(column.shape, Shape::Integer { .. }) {
+                    survey
+                        .alone
+                        .push(plain(&name.column(&column.name).to_string()));
+                }
                 survey.undecided += usize::from(line.decision == DECIDE);
                 _ = writeln!(
                     out,
@@ -693,7 +710,7 @@ impl Proposal<'_> {
                 ", perhaps follow {}",
                 plain(&target.to_string())
             );
-        } else if facts.filled > 0 && is_named_as_reference(&column.name, &column.shape) {
+        } else if facts.filled > 0 && self.is_reference(seen, place) {
             line.reason += ", if it refers to a row then follow table.column";
             line.is_loose = true;
         }
@@ -706,7 +723,7 @@ impl Proposal<'_> {
         } else if hint.is_none()
             && !line.is_loose
             && !seen.table.is_in_reference(&column.name)
-            && column.shape.rank() > 0
+            && self.is_clear(seen, place)
             && let Some(mask) = safe
         {
             line.decide(few_values(mask, facts, &fits));
@@ -717,6 +734,41 @@ impl Proposal<'_> {
         }
         line.warn_of_limit(column, facts, is_unique);
         line
+    }
+
+    /// Whether a whole number can refer to a row: by its name, or because
+    /// all its values are in a key of another column.
+    fn is_reference(&self, seen: &Seen, place: usize) -> bool {
+        let column = &seen.table.columns[place];
+        if self
+            .names
+            .is_reference(&seen.table.name, &column.name, &column.shape)
+        {
+            return true;
+        }
+        if !matches!(column.shape, Shape::Integer { is_flag: false, .. }) {
+            return false;
+        }
+        let numbers = &seen.facts[place].numbers_seen;
+        self.tables.iter().any(|other| {
+            other.table.columns.iter().enumerate().any(|(at, key)| {
+                let is_itself = other.table.name == seen.table.name && at == place;
+                let is_key = key.is_counter || other.table.has_unique(&key.name);
+                !is_itself && is_key && numbers.is_within(&other.facts[at].numbers_seen)
+            })
+        })
+    }
+
+    /// Whether a column is clearly a price, a quantity, a flag or a date, and
+    /// can be masked without asking.
+    fn is_clear(&self, seen: &Seen, place: usize) -> bool {
+        let column = &seen.table.columns[place];
+        match column.shape {
+            Shape::Integer { is_flag: false, .. } => {
+                is_quantity(&column.name) && !self.is_reference(seen, place)
+            }
+            _ => column.shape.rank() > 0,
+        }
     }
 
     fn paths(&self, facts: &Facts) -> Vec<(String, String, String)> {
@@ -817,20 +869,27 @@ impl Line {
     /// Says that `apply` will stop at this column, because it cannot compare
     /// so many values.
     fn warn_of_limit(&mut self, column: &Column, facts: &Facts, is_unique: bool) {
+        let room = match column.shape {
+            Shape::Text(room) => room,
+            _ => u64::MAX,
+        };
+        let is_short = room < TAG_LENGTH as u64;
         let many = match self.decision.as_str() {
-            "text" | "email" => {
-                column.collation.counts_case() && facts.far_capitals > MOST_SEEN as u64
-            }
-            "code" => {
-                matches!(column.shape, Shape::Text(room) if room < SHORTEST_TAG as u64)
-                    && facts.foreign > MOST_SEEN as u64
-            }
+            "email" => column.collation.counts_case() && facts.far_capitals > MOST_SEEN as u64,
+            "code" => is_short && facts.foreign > MOST_SEEN as u64,
             _ => false,
         };
         if is_unique && many {
+            let advice = if !is_short {
+                "use text"
+            } else if column.is_nullable {
+                "use null"
+            } else {
+                "keep it, if it holds nothing about people"
+            };
             _ = write!(
                 self.reason,
-                ", apply stops here: more than {MOST_SEEN} values could clash and cannot all be compared, so use null"
+                ", apply stops here: more than {MOST_SEEN} values could clash and cannot all be compared, {advice}"
             );
         }
     }
@@ -967,29 +1026,4 @@ fn is_name_of_person(words: &[String]) -> bool {
     let in_list = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
     let has_name = in_list(NAME);
     in_list(ALONE) || (in_list(WHO) && has_name)
-}
-
-pub(crate) fn is_named_as_reference(name: &str, shape: &Shape) -> bool {
-    let is_number = matches!(shape, Shape::Integer { is_flag: false, .. });
-    let words = words_of(name);
-    is_number && words.len() > 1 && words.iter().any(|word| word == "id")
-}
-
-/// The words in a name such as `billing_firstName`.
-fn words_of(name: &str) -> Vec<String> {
-    let mut words = vec![String::new()];
-    let mut was_lower = false;
-    for character in name.chars() {
-        let starts = character.is_uppercase() && was_lower;
-        if starts || !character.is_alphabetic() {
-            words.push(String::new());
-        }
-        if character.is_alphabetic()
-            && let Some(word) = words.last_mut()
-        {
-            word.extend(character.to_lowercase());
-        }
-        was_lower = character.is_lowercase();
-    }
-    words
 }

@@ -1,0 +1,14 @@
+CREATE DATABASE refs;
+USE refs;
+CREATE TABLE orders_status (orders_status_id INT PRIMARY KEY, label VARCHAR(20));
+CREATE TABLE orders (orders_id INT AUTO_INCREMENT PRIMARY KEY, orders_status INT, qty INT);
+CREATE TABLE dept (dept_no INT PRIMARY KEY);
+CREATE TABLE emp (emp_id INT AUTO_INCREMENT PRIMARY KEY, dept_no INT, works_in INT, age INT);
+CREATE TABLE users (id INT AUTO_INCREMENT PRIMARY KEY);
+CREATE TABLE logs (id INT AUTO_INCREMENT PRIMARY KEY, created_by INT, parent INT, user_ref INT, hits INT);
+INSERT INTO orders_status VALUES (1,'new'),(2,'paid'),(3,'sent'),(4,'done'),(5,'lost');
+INSERT INTO orders (orders_id, orders_status, qty) VALUES (1,2,1),(2,3,2),(3,4,3),(4,5,4),(5,1,5),(6,2,6),(7,3,0),(8,4,1),(9,5,2),(10,1,3),(11,2,4),(12,3,5),(13,4,6),(14,5,0),(15,1,1),(16,2,2),(17,3,3),(18,4,4),(19,5,5),(20,1,6),(21,2,0),(22,3,1),(23,4,2),(24,5,3),(25,1,4),(26,2,5),(27,3,6),(28,4,0),(29,5,1),(30,1,2),(31,2,3),(32,3,4),(33,4,5),(34,5,6),(35,1,0),(36,2,1),(37,3,2),(38,4,3),(39,5,4),(40,1,5),(41,2,6),(42,3,0),(43,4,1),(44,5,2),(45,1,3),(46,2,4),(47,3,5),(48,4,6),(49,5,0),(50,1,1),(51,2,2),(52,3,3),(53,4,4),(54,5,5),(55,1,6),(56,2,0),(57,3,1),(58,4,2),(59,5,3),(60,1,4);
+INSERT INTO dept VALUES (10),(20),(30),(40);
+INSERT INTO emp (dept_no, works_in, age) VALUES (10,20,31),(20,30,41),(30,10,52),(40,40,23);
+INSERT INTO users VALUES (1),(2),(3),(4);
+INSERT INTO logs (created_by, parent, user_ref, hits) VALUES (1,1,4,100),(2,1,3,200),(3,2,2,300),(4,3,1,400);

@@ -284,6 +284,12 @@ fn run_plan(arguments: &PlanArguments) -> Result<(), Error> {
     } else {
         complain(&"nothing left to decide by hand: read the plan before you apply it");
     }
+    if !survey.alone.is_empty() {
+        complain(&format!(
+            "whole numbers masked on their own, so a join through one finds fewer rows: {}",
+            survey.alone.join(", ")
+        ));
+    }
     Ok(())
 }
 

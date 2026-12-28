@@ -880,7 +880,10 @@ fn proposed(name: &str, shape: &Shape, kind: Option<Kind>) -> Option<Mask> {
     if has(&["lastname", "surname", "achternaam"]) || (has(&["last", "family"]) && has(&["name"])) {
         return Some(Mask::LastName);
     }
-    if has(&["fullname", "naam"]) || (has(&["full", "contact", "customer"]) && has(&["name"])) {
+    if has(&["fullname", "naam", "klantnaam"])
+        || (has(&["full", "contact", "customer", "client", "klant"]) && has(&["name"]))
+        || is_name_of_person(&words)
+    {
         return Some(Mask::Name);
     }
     if kind == Some(Kind::Phone) {
@@ -893,6 +896,22 @@ fn proposed(name: &str, shape: &Shape, kind: Option<Kind>) -> Option<Mask> {
         "street", "address", "city", "town", "straat", "adres", "plaats", "company",
     ]);
     is_address.then_some(Mask::Text)
+}
+
+/// A column named for the person it holds, in plural too: `customers_name`,
+/// `billing_name`, `cc_owner`.
+fn is_name_of_person(words: &[String]) -> bool {
+    const WHO: &[&str] = &[
+        "customer", "client", "contact", "billing", "delivery", "shipping", "buyer", "klant",
+        "factuur", "bezorg", "verzend",
+    ];
+    const ALONE: &[&str] = &["owner", "recipient", "eigenaar", "ontvanger", "besteller"];
+    const NAME: &[&str] = &["name", "naam", "namen"];
+    let single = |word: &String| word.strip_suffix('s').unwrap_or(word).to_owned();
+    let words: Vec<String> = words.iter().map(single).collect();
+    let in_list = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    let has_name = in_list(NAME);
+    in_list(ALONE) || (in_list(WHO) && has_name)
 }
 
 fn is_named_as_reference(name: &str, shape: &Shape) -> bool {

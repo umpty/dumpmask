@@ -4,8 +4,6 @@
 
 Turns a MySQL or MariaDB dump into one with invented data in which every relation still holds.
 
-Not released yet.
-
 ## Install and update
 
 Linux and macOS:

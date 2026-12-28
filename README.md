@@ -100,7 +100,7 @@ Comments, also those of tables and columns, the accounts behind `DEFINER`, state
 - Names and numbers are invented, and one can happen to belong to somebody. Mail goes to `example.com` and phone numbers start with the unused country code 999.
 - The result first stands in a temporary file, so it needs the space of a dump. With `-o` that file is next to the result, otherwise in the directory for temporary files, which `TMPDIR` changes.
 - A generated column is computed again, from invented values. An expression that fails on them, such as one that reads a date from a text, fails when the result is loaded.
-- One value at a time is in memory. On a Linux worker of GitHub, a dump of 1 GB with every column masked took 5 MB of memory and 45 seconds.
+- One value at a time is in memory. On Linux workers of GitHub, a dump of 1 GB with every column masked took 5 MB of memory and 35 to 63 seconds, depending on the machine.
 - It reads what `mysqldump` and `mariadb-dump` write as SQL, those of Percona Server included. Dumps of phpMyAdmin and mydumper, `--tab` and `--xml` are not supported.
 
 ## Development

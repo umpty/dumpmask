@@ -76,13 +76,52 @@ fn case_and_accents_differ_and_agree_as_the_column_says() {
     let small = |text: &str| text.replace('I', "ı").to_lowercase();
     assert_ne!(small(&values[0]), small(&values[1]));
     let letters: Vec<String> = ('a'..='z')
-        .filter(|l| *l != 'y')
+        .filter(|l| !"hy".contains(*l))
         .map(String::from)
         .collect();
     let letters: Vec<&str> = letters.iter().map(String::as_str).collect();
     let lithuanian = "char(1) COLLATE utf8mb4_lithuanian_ci UNIQUE";
     let values = column(lithuanian, "code", &letters);
     assert!(!values.contains(&"y".to_owned()) && are_distinct(&values));
+}
+
+#[test]
+fn capitals_that_the_character_set_tells_apart_stay_apart() {
+    for (charset, texts) in [
+        ("latin1", ["Šana", "šana", "Ž", "ž"]),
+        ("latin7", ["Ø", "ø", "Ŗ", "ŗ"]),
+        ("cp932", ["Α", "α", "Я", "я"]),
+        ("ujis", ["É", "é", "Ł", "ł"]),
+        ("hp8", ["É", "é", "Ñ", "ñ"]),
+    ] {
+        for mask in ["text", "email", "code"] {
+            let kind = format!("varchar(40) CHARACTER SET {charset} UNIQUE");
+            let values = column(&kind, mask, &texts);
+            let small: Vec<String> = values.iter().map(|value| value.to_lowercase()).collect();
+            assert!(are_distinct(&small), "{charset} {mask}: {values:?}");
+        }
+    }
+    let dotted = |end: &str| {
+        let kind = format!("varchar(40) COLLATE utf8mb4_uca1400_turkish_{end} UNIQUE");
+        let values = column(&kind, "text", &["\u{130}zmir", "izmir"]);
+        values[0].to_lowercase() == values[1].to_lowercase()
+    };
+    assert!(dotted("ai_ci") && !dotted("as_ci"));
+}
+
+#[test]
+fn ch_never_takes_the_place_of_c_in_lithuanian() {
+    let texts: Vec<String> = ('a'..='g')
+        .flat_map(|first| ('i'..='x').map(move |second| format!("{first}{second}")))
+        .collect();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let old = "varchar(9) COLLATE utf8mb3_lithuanian_ci UNIQUE";
+    for _ in 0..10 {
+        let values = column(old, "code", &texts);
+        assert!(!values.contains(&"ch".to_owned()), "{values:?}");
+    }
+    let values = column(old, "code", &["ch", "d", "liga", "lyga"]);
+    assert!(values[0].len() > 2 && values[2] == values[3], "{values:?}");
 }
 
 #[test]

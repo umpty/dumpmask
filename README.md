@@ -86,7 +86,7 @@ Comments, also those of tables and columns, the accounts behind `DEFINER`, state
 
 ### What stays equal
 
-- The same value becomes the same invented value in all columns with the same one of `text`, `email`, `name`, `first-name`, `last-name`, `phone`, `iban` and `ip`. Values that differ in case only become values that differ in case only.
+- The same value becomes the same invented value in all columns with the same one of `text`, `email`, `name`, `first-name`, `last-name`, `phone`, `iban` and `ip`. Values that differ in case only become values that differ in case only, where the collation has both as one letter: `Š` and `š` are two in `latin1`.
 - `number`, `code` and `date` belong to one column. Foreign keys follow the column they refer to. Where the database does not define a relation, write `follow table.column`. The plan points to columns that are named like one.
 - Different values stay different with `text`, `email`, `number`, `code`, `date` and `iban`, so unique keys keep working. What counts as different is what the collation of the column says. All collations of MySQL 8.4 and MariaDB 11.8 were asked.
 - In a few languages, such as Croatian, Czech and Turkish, two spellings that the server calls equal can become two values. That breaks no key, but a join on them loses a row. It does the same for `ß` and `ss`, `æ` and `ae`.
@@ -100,7 +100,7 @@ Comments, also those of tables and columns, the accounts behind `DEFINER`, state
 - Names and numbers are invented, and one can happen to belong to somebody. Mail goes to `example.com` and phone numbers start with the unused country code 999.
 - The result first stands in a temporary file, so it needs the space of a dump. With `-o` that file is next to the result, otherwise in the directory for temporary files, which `TMPDIR` changes.
 - A generated column is computed again, from invented values. An expression that fails on them, such as one that reads a date from a text, fails when the result is loaded.
-- One value at a time is in memory. On a Linux worker of GitHub, a dump of 1 GB with every column masked took 5 MB of memory and 36 seconds.
+- One value at a time is in memory. On a Linux worker of GitHub, a dump of 1 GB with every column masked took 5 MB of memory and 45 seconds.
 - It reads what `mysqldump` and `mariadb-dump` write as SQL, those of Percona Server included. Dumps of phpMyAdmin and mydumper, `--tab` and `--xml` are not supported.
 
 ## Development

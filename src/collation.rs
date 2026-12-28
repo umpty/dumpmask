@@ -12,7 +12,8 @@ use unicode_normalization::char::is_combining_mark;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Letters {
     AllDiffer,
-    /// `i` and `y` are one letter in Lithuanian.
+    /// `i` and `y` are one letter in Lithuanian, and `ch` can equal `c`: so
+    /// `h` has no place.
     Lithuanian,
     /// These letters are equal to others in ways that a table cannot say: in
     /// MySQL and not in MariaDB, or a capital to the small letter of another.
@@ -26,9 +27,21 @@ enum Letters {
     Macce,
 }
 
+/// Which capitals outside `A` to `Z` equal their small letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Capitals {
+    None,
+    /// Those that are equal in all one-byte character sets.
+    Shared,
+    All,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Collation {
     letters: Letters,
+    capitals: Capitals,
+    /// Whether a letter with an accent never equals the one without.
+    counts_accents: bool,
     /// Whether a letter with an accent equals the one without.
     folds_accents: bool,
     /// Two letters that count as one, unless only the second is a capital.
@@ -42,6 +55,12 @@ const PAIRS: &[(&[&str], &[&str])] = &[
     (&["spanish2", "trad"], &["ch", "ll"]),
     (&["croatian", "hr", "bs", "latn"], &["lj", "nj"]),
     (&["hu"], &["cs", "dz", "gy", "ly", "ny", "sz", "ty", "zs"]),
+];
+
+/// Character sets that tell capitals outside `A` to `Z` from small letters,
+/// also in collations without case.
+const COUNT_CAPITALS: &[&str] = &[
+    "big5", "cp932", "eucjpms", "euckr", "gb2312", "gbk", "hp8", "sjis", "ujis",
 ];
 
 /// Collations for no language in particular. The others tell some letters with
@@ -94,8 +113,10 @@ impl Collation {
             Letters::Macce
         } else if !is_unicode || counts_accents {
             Letters::AllDiffer
-        } else if has(&["lv"]) || (counts_case && has(&["lithuanian"])) {
+        } else if has(&["lv"]) {
             Letters::Without(b"iy")
+        } else if counts_case && has(&["lithuanian"]) {
+            Letters::Without(b"hiy")
         } else if counts_case && has(&["roman"]) {
             Letters::Without(b"ijuv")
         } else if has(&["lithuanian", "lt"]) {
@@ -109,9 +130,18 @@ impl Collation {
             .iter()
             .find(|(words, _)| is_unicode && has(words))
             .map_or(&[][..], |(_, pairs)| *pairs);
+        let capitals = if COUNT_CAPITALS.contains(&charset) || has(&["tr"]) {
+            Capitals::None
+        } else if is_unicode {
+            Capitals::All
+        } else {
+            Capitals::Shared
+        };
         Self {
             pairs,
             letters,
+            capitals,
+            counts_accents,
             folds_accents: is_unicode && WITHOUT_ACCENTS.contains(&rest),
         }
     }
@@ -120,8 +150,8 @@ impl Collation {
     pub(crate) fn letters(self) -> u32 {
         match self.letters {
             Letters::AllDiffer => 26,
-            Letters::Lithuanian | Letters::Macce => 25,
-            Letters::Latin => 24,
+            Letters::Macce => 25,
+            Letters::Latin | Letters::Lithuanian => 24,
             Letters::Without(letters) => 26 - u32::try_from(letters.len()).unwrap_or(0),
             Letters::Apart(_) => 27,
         }
@@ -130,7 +160,7 @@ impl Collation {
     fn absent(self) -> &'static [u8] {
         match self.letters {
             Letters::AllDiffer | Letters::Apart(_) => b"",
-            Letters::Lithuanian => b"y",
+            Letters::Lithuanian => b"hy",
             Letters::Latin => b"jv",
             Letters::Without(letters) => letters,
             Letters::Macce => b"n",
@@ -139,7 +169,7 @@ impl Collation {
 
     /// Whether some plain letters have no place in the alphabet.
     pub(crate) fn has_gaps(self) -> bool {
-        matches!(self.letters, Letters::Without(_))
+        matches!(self.letters, Letters::Without(_) | Letters::Lithuanian)
     }
 
     /// Whether this is a capital that is not equal to its small letter.
@@ -163,6 +193,7 @@ impl Collation {
         }
         let letter = match (self.letters, character.to_ascii_lowercase() as u8) {
             (Letters::Without(letters), letter) if letters.contains(&letter) => return None,
+            (Letters::Lithuanian, b'h') => return None,
             (Letters::Lithuanian, b'y') | (Letters::Latin, b'j') => b'i',
             (Letters::Latin, b'v') => b'u',
             (Letters::Macce, b'n') => b'm',
@@ -196,14 +227,27 @@ impl Collation {
         is_split && self.pairs.iter().any(is_pair)
     }
 
-    /// A character as it is compared, without its case.
-    pub(crate) fn lower(self, character: char) -> char {
+    /// A character as it is compared, without its case. Asked for what other
+    /// collations agree on, it is the same in nearly all of them.
+    pub(crate) fn lower(self, character: char, is_agreed: bool) -> char {
         match character {
             'I' if self.is_apart(character) => '\u{131}',
-            '\u{130}' if self.letters == Letters::Apart('i') => 'i',
+            '\u{130}' if self.letters == Letters::Apart('i') && !self.counts_accents => 'i',
             // A character that no text has.
             _ if self.is_apart(character) => '\u{e000}',
-            _ => lower(character),
+            _ => {
+                let has_small = match self.capitals {
+                    _ if character.is_ascii() => true,
+                    Capitals::None => false,
+                    Capitals::All if !is_agreed => is_capital_in_unicode(character),
+                    Capitals::Shared | Capitals::All => is_capital_everywhere(character),
+                };
+                if has_small {
+                    small_letter(character)
+                } else {
+                    character
+                }
+            }
         }
     }
 
@@ -217,15 +261,23 @@ impl Collation {
     }
 }
 
-/// The small letter of a capital in the scripts where every collation without
-/// case agrees on it. Elsewhere the character itself.
-fn lower(character: char) -> char {
-    let is_agreed = matches!(character,
-        'A'..='Z' | '\u{c0}'..='\u{12f}' | '\u{132}'..='\u{17f}'
-        | '\u{391}'..='\u{3a9}' | '\u{400}'..='\u{42f}');
+fn is_capital_in_unicode(character: char) -> bool {
+    matches!(character,
+        '\u{c0}'..='\u{12f}' | '\u{132}'..='\u{17f}'
+        | '\u{391}'..='\u{3a9}' | '\u{400}'..='\u{42f}')
+}
+
+/// Without the letters that at least one table forgot, such as `Š` in `latin1`.
+fn is_capital_everywhere(character: char) -> bool {
+    matches!(character,
+        '\u{c0}'..='\u{de}' | '\u{391}'..='\u{3a9}' | '\u{410}'..='\u{42f}')
+        && !matches!(character, '\u{cb}' | '\u{ce}' | '\u{d8}' | '\u{3a3}')
+}
+
+fn small_letter(character: char) -> char {
     let mut small = character.to_lowercase();
     match (small.next(), small.next()) {
-        (Some(small), None) if is_agreed => small,
+        (Some(small), None) => small,
         _ => character,
     }
 }
@@ -254,6 +306,7 @@ mod tests {
         "utf8mb4_0900_ai_ci",
         "utf8mb4_bin",
         "utf8mb4_lt_0900_ai_ci",
+        "utf8mb3_lithuanian_ci",
         "utf8mb3_roman_ci",
         "utf8mb4_tr_0900_ai_ci",
         "macce_general_ci",
@@ -296,11 +349,16 @@ mod tests {
         assert_eq!(place("utf8mb4_lv_0900_ai_ci", 'y'), None);
         let turkish = Collation::new("utf8mb4_turkish_ci");
         assert_ne!(turkish.place('I'), turkish.place('i'));
-        assert_eq!(turkish.lower('I'), '\u{131}');
+        assert_eq!(turkish.lower('I', false), '\u{131}');
         assert!(Collation::new("utf8mb4_hr_0900_ai_ci").splits_pair('n', 'J'));
         assert!(!Collation::new("utf8mb4_hr_0900_ai_ci").splits_pair('N', 'j'));
         assert!(!Collation::new("utf8mb4_0900_ai_ci").splits_pair('n', 'J'));
-        assert_eq!(Collation::new("").lower('\u{416}'), '\u{436}');
-        assert_eq!(Collation::new("").lower('\u{1e9e}'), '\u{1e9e}');
+        let lower = |name, character| Collation::new(name).lower(character, false);
+        assert_eq!(lower("", '\u{416}'), '\u{436}');
+        assert_eq!(lower("", '\u{1e9e}'), '\u{1e9e}');
+        assert_eq!(lower("latin1_swedish_ci", '\u{160}'), '\u{160}');
+        assert_eq!(lower("latin1_swedish_ci", '\u{c9}'), '\u{e9}');
+        assert_eq!(lower("utf8mb4_general_ci", '\u{160}'), '\u{161}');
+        assert_eq!(lower("ujis_japanese_ci", '\u{c9}'), '\u{c9}');
     }
 }

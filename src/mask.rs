@@ -366,7 +366,7 @@ impl Masker {
 
     /// Takes a text apart into what every collation without case compares, and
     /// the rest of its spelling.
-    fn spelled(&self, text: &str, folds_accents: bool) -> Spelled {
+    fn spelled(&self, text: &str, is_linked: bool) -> Spelled {
         let trimmed = text.trim_end_matches(' ');
         let mut spelled = Spelled {
             seed: String::with_capacity(trimmed.len()),
@@ -376,7 +376,7 @@ impl Masker {
         };
         let mut before = ' ';
         for character in trimmed.chars() {
-            let small = self.collation.lower(character);
+            let small = self.collation.lower(character, !is_linked);
             if self.collation.splits_pair(before, character) {
                 spelled.has_split_pair = true;
                 spelled.seed.push(SPLIT);
@@ -385,7 +385,7 @@ impl Masker {
             if character.is_alphabetic() {
                 spelled.capitals.push(small != character);
             }
-            spelled.seed.push(if folds_accents {
+            spelled.seed.push(if is_linked {
                 self.collation.plain(small)
             } else {
                 small

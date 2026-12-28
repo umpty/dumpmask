@@ -133,6 +133,8 @@ impl Server {
                 .rsplit_once("at line ")
                 .and_then(|(_, rest)| rest.split(':').next()?.parse().ok())
                 .unwrap_or(usize::MAX);
+            let kept = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("refused.sql");
+            _ = std::fs::write(kept, script);
             let script = String::from_utf8_lossy(script);
             let table = script
                 .lines()
@@ -440,7 +442,8 @@ impl Numbers {
 /// has, and expects that it says the same about the invented ones.
 fn try_collations(server: &Server, is_mariadb: bool) {
     let question: &[u8] = if is_mariadb {
-        b"SELECT DISTINCT full_collation_name, character_set_name FROM information_schema.collation_character_set_applicability ORDER BY 1"
+        // Older servers know one name only, and newer ones a short one as well.
+        b"SELECT DISTINCT IF(collation_name LIKE CONCAT(character_set_name, '%'), collation_name, CONCAT(character_set_name, '_', collation_name)), character_set_name FROM information_schema.collation_character_set_applicability ORDER BY 1"
     } else {
         b"SELECT collation_name, character_set_name FROM information_schema.collations ORDER BY 1"
     };
@@ -467,6 +470,20 @@ fn try_collations(server: &Server, is_mariadb: bool) {
     // A server with thousands of tables at once asks more than a test should.
     for (part, collations) in collations.chunks(100).enumerate() {
         try_some_collations(server, collations, Numbers(part as u64));
+    }
+}
+
+/// Many short words, and every letter as a capital and as a small one.
+fn short_words(script: &mut String, numbers: &mut Numbers) {
+    let letters: Vec<char> = ('a'..='z').chain('A'..='Z').collect();
+    for _ in 0..200 {
+        let word = numbers.word(&letters, 2);
+        _ = write!(script, ",('{word}','{word}')");
+    }
+    let others = "ĀĄČĎĘĞĢİĶŁŃŇŐŒŔŖŘŚŞŠŤŮŰŸŹŻŽΑΒΓΔΣΩЁЂЃІЇЎАБВГЙЯ";
+    for letter in ('À'..='Þ').chain(others.chars()) {
+        let small = letter.to_lowercase();
+        _ = write!(script, ",('{letter}','{letter}'),('{small}','{small}')");
     }
 }
 
@@ -509,6 +526,14 @@ INSERT IGNORE INTO t{place} VALUES "
                     .map_or("NULL".to_owned(), |letter| format!("'{letter}'")),
             );
         }
+        _ = write!(
+            script,
+            ";\nCREATE TABLE s{place} (short VARCHAR(9), login VARCHAR(60), \
+UNIQUE KEY a (short), UNIQUE KEY b (login)) \
+DEFAULT CHARACTER SET {charset} COLLATE {collation};\n\
+INSERT IGNORE INTO s{place} VALUES ('0','0')"
+        );
+        short_words(&mut script, &mut numbers);
         // The same words, written in other ways.
         _ = write!(
             script,

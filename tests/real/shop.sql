@@ -37,7 +37,7 @@ CREATE TABLE users (
   name_length INT AS (CHAR_LENGTH(full_name)) VIRTUAL,
   shouted VARCHAR(60) AS (UPPER(full_name)) STORED,
   KEY nick (nick) COMMENT 'QQMARK'
-) COMMENT='QQMARK table' CONNECTION='QQMARK';
+) COMMENT='QQMARK table';
 INSERT INTO users (email, full_name, first_name, nick, bsn, account, phone, last_ip, born, seen, made, slot, since, epoch, points, balance, ratio, weight, is_vip, flags, avatar, secret_token, token_key, prefs, meta, packed, status, tags, place, odd) VALUES
 ('jan.qqmark@corp.nl', 'Jan QQMARK', 'QQMARK', 'qqmark1', '111222333', 'NL91ABNA0417164300', '+31612345678', '81.2.69.142', '1977-07-07', '2024-02-29 11:12:13.456', '2024-02-29 11:12:13', '23:59:59', 1977, 1700000001, 4294967295, 88776.55, 8.8776655e10, 3.4e38, 1, b'11111', 'QQMARK\0\n\r\'\\"\Z', 'QQMARK', UNHEX('51514D41524B00112233445566778899'), '{"mail": "jan.qqmark@corp.nl", "list": [1, 2.50, "QQMARK"], "deep": {"on": true, "none": null}}', 'a:1:{s:5:"email";s:18:"jan.qqmark@corp.nl";}', 'eyJtYWlsIjoicXFtYXJrQGNvcnAubmwifQ==', 'QQMARK active', 'QQMARK a,c', ST_GeomFromText('POINT(52.37 4.89)'), 'line one QQMARK\nline two; it''s "quoted" \\ `x` -- no /* comment */ \t end'),
 ('piet.qqmark@corp.nl', 'Piet QQMARK', 'QQMARK', 'qqmark2', '123456782', 'DE89370400440532013000', '06-12345678', '2a00:1450:400e::1', '1980-12-31', '2024-01-01 00:00:00', '1970-01-02 00:00:01', '-120:10:11', 2155, -5, 0, -0.05, -1.5e-10, 0, 0, b'0', '', '', UNHEX('00000000000000000000000000000001'), '{}', '', '', 'it''s off', '', NULL, ''),

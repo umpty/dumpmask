@@ -87,10 +87,10 @@ fn case_and_accents_differ_and_agree_as_the_column_says() {
 
 #[test]
 fn the_same_value_is_the_same_in_every_column_with_the_same_mask() {
-    let dump = "CREATE TABLE users (login varchar(60), mail varchar(80), UNIQUE KEY l (login));
-CREATE TABLE logs (login varchar(40), mail varchar(90) COLLATE utf8mb4_bin, note text);
-INSERT INTO users VALUES ('jan','Jan@corp.nl');
-INSERT INTO logs VALUES ('jan','Jan@corp.nl','jan');
+    let dump = "CREATE TABLE users (login varchar(60), mail varchar(80), UNIQUE KEY l (login)) COLLATE=utf8mb4_0900_ai_ci;
+CREATE TABLE logs (login varchar(40) COLLATE utf8mb4_bin, mail varchar(90) COLLATE utf8mb4_bin, note text);
+INSERT INTO users VALUES ('José','Jan@corp.nl');
+INSERT INTO logs VALUES ('José','Jan@corp.nl','José');
 ";
     let plan = "[tables.users]\nlogin = \"text\"\nmail = \"email\"
 [tables.logs]\nlogin = \"text\"\nmail = \"email\"\nnote = \"text\"\n";

@@ -244,7 +244,7 @@ impl<W: Write> Applier<'_, W> {
                         .chosen
                         .entry(name.table.clone())
                         .or_default()
-                        .push(plain(&title));
+                        .push((0, plain(&title)));
                     Leaf::Keep(accepted)
                 }
                 _ => continue,
@@ -357,7 +357,7 @@ impl<W: Write> Applier<'_, W> {
                     .chosen
                     .entry(name.table.clone())
                     .or_default()
-                    .push(format!("the list of {}", plain(&name.column)));
+                    .push((0, format!("the list of {}", plain(&name.column))));
                 self.look_at_definition(&name, column, &[]);
             }
         }

@@ -22,7 +22,7 @@ const PHONE_DIGITS: std::ops::RangeInclusive<usize> = 6..=11;
 /// Below this many letters two values soon become the same one.
 pub(crate) const SHORTEST_TAG: usize = 9;
 /// More values than this are not remembered. They take 10 MB.
-const MOST_SEEN: usize = 400_000;
+pub(crate) const MOST_SEEN: usize = 400_000;
 /// So many letters show whether some values differ by an accent only.
 const MOST_SPELLINGS: usize = 10_000;
 /// Among more capitals two patterns never become the same one by chance.

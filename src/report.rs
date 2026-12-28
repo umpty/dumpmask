@@ -23,7 +23,7 @@ pub(crate) struct Report {
     pub(crate) definers: usize,
     pub(crate) server: BTreeMap<Server, usize>,
     /// Columns that somebody chose to copy.
-    pub(crate) chosen: ByTable,
+    pub(crate) chosen: BTreeMap<TableName, Vec<(u8, String)>>,
     /// Counters of the server, and the columns that refer to them.
     pub(crate) counters: ByTable,
     /// What the plan does not say what it was made for.
@@ -106,7 +106,16 @@ impl Report {
         let is_quiet = self.chosen.is_empty() && self.code.is_empty() && self.keys.is_empty();
         if !is_quiet {
             writeln!(out, "LOOK AT THIS. The plan says to copy it as it is:")?;
-            write_tables(out, &self.chosen)?;
+            let mut chosen: ByTable = BTreeMap::new();
+            for (table, columns) in &self.chosen {
+                let mut columns = columns.clone();
+                columns.sort_by_key(|(rank, _)| *rank);
+                chosen.insert(
+                    table.clone(),
+                    columns.into_iter().map(|(_, name)| name).collect(),
+                );
+            }
+            write_tables(out, &chosen)?;
             for title in &self.code {
                 writeln!(out, "  {title}")?;
             }

@@ -115,6 +115,14 @@ struct Computed {
 }
 
 impl Table {
+    /// Whether a foreign key of this table starts at the column.
+    pub(crate) fn is_in_reference(&self, name: &str) -> bool {
+        let is_it = |column: &String| column.eq_ignore_ascii_case(name);
+        self.references
+            .iter()
+            .any(|reference| reference.columns.iter().any(is_it))
+    }
+
     /// Whether it holds names and types of columns only, as the stand-in for a
     /// view does.
     pub(crate) fn is_bare(&self) -> bool {

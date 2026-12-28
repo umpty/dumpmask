@@ -35,6 +35,8 @@ pub(crate) struct Facts {
     numbers: u64,
     /// Values with a letter outside a to z.
     pub(crate) foreign: u64,
+    /// Values with a capital behind the 15th letter.
+    pub(crate) far_capitals: u64,
     /// The lowest and the highest whole number.
     pub(crate) span: Option<(i64, i64)>,
     pub(crate) evidence: Evidence,
@@ -107,6 +109,10 @@ impl Facts {
             self.span = Some((least.min(number), most.max(number)));
         }
         self.foreign += u64::from(!bytes.is_ascii());
+        self.far_capitals += u64::from(
+            std::str::from_utf8(bytes)
+                .is_ok_and(|text| text.chars().skip(15).any(char::is_uppercase)),
+        );
         let words = bytes.split(u8::is_ascii_whitespace).count();
         for (count, is_one) in [
             (&mut self.emails, detect::is_email(bytes)),

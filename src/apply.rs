@@ -154,6 +154,9 @@ impl<W: Write> Applier<'_, W> {
                 if self.plan.code.get(&format!("view {name}")) == Some(&Choice::Drop) {
                     return Ok(());
                 }
+                if !self.plan.keeps_comments {
+                    self.inner_comments(statement, &mut edits);
+                }
             }
             Meaning::Code(routine) => match self.routine(statement, &routine)? {
                 Some(changes) => edits = changes,

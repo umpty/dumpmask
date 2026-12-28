@@ -442,6 +442,7 @@ fn try_hidden_text(server: &Server, is_mariadb: bool) {
         "CREATE SEQUENCE f COMMENT='QQMARK'",
         "ALTER DATABASE hidden COMMENT 'QQMARK'",
         "CREATE VIEW g AS SELECT a /*M!100000 QQMARK owes money */ FROM t",
+        "CREATE VIEW l AS SELECT a /* QQMARK owes money */ + 1 FROM t",
         "CREATE VIEW h (`one`) AS SELECT b FROM t WITH CHECK OPTION",
         "CREATE EVENT i ON SCHEDULE EVERY 1 YEAR DO SELECT 1 /*M!100000 QQMARK */",
         "CREATE TRIGGER j BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1 /*M!100000 QQMARK */",

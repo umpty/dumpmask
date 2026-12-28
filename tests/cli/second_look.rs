@@ -497,3 +497,36 @@ fn a_generated_column_of_copied_ones_is_named() {
     let run = apply("[tables.t]\na = \"keep\"\nb = \"computed\"\n", dump);
     assert!(run.err.contains("\n  t: a, b\n"), "{}", run.err);
 }
+
+#[test]
+fn no_word_comes_through_beside_what_is_read() {
+    let stand_in = "/*!50001 CREATE VIEW `v` AS SELECT 1 AS `a` /* Jansen */ */;\n";
+    let bare = "/*!50001 CREATE TABLE `v` (`a` tinyint /* Jansen */) */;\n";
+    for dump in [stand_in, bare] {
+        let run = apply(COLUMNS, format!("{TABLE}{dump}"));
+        assert_eq!(run.code, Some(0), "{}", run.err);
+        assert!(!run.out.contains("Jansen"), "{}", run.out);
+        assert!(run.err.contains("Left out: 1 comment"), "{}", run.err);
+    }
+    for view in [
+        "CREATE /* Jansen */ VIEW `v` AS select `t`.`a` AS `a` from `t`;\n",
+        "CREATE VIEW `v` /* Jansen */ AS select `t`.`a` AS `a` from `t`;\n",
+        "CREATE VIEW `v` AS select (`t`.`a` + 1) AS `a /* Jansen */ + 1` from `t`;\n",
+        "CREATE VIEW `v` (`a -- Jansen`) AS select `t`.`a` AS `a` from `t`;\n",
+        "CREATE VIEW `v` AS select concat('') AS `concat('Jansen')` from `t`;\n",
+    ] {
+        let plan = plan_of(&format!("{TABLE}{view}"), &[]);
+        assert!(plan.contains("\"view v\" = \"DECIDE\""), "{view}{plan}");
+    }
+    let hash = "CREATE TABLE t (a int) PARTITION BY HASH (`a`) (PARTITION p ENGINE = Jansen);\n";
+    assert!(plan_of(hash, &[]).contains("\"partitions t\" = \"DECIDE\""));
+    let ordinary =
+        "CREATE TABLE t (a int)\n/*!50100 PARTITION BY LINEAR HASH (`a`)\nPARTITIONS 4 */;\n";
+    assert!(plan_of(ordinary, &[]).contains("\"partitions t\" = \"keep\""));
+    let kind = run(
+        &["plan"],
+        b"CREATE TABLE t (a int);\nCREATE TABLE u (a jansen);\n",
+    );
+    assert_eq!(kind.code, Some(1), "{}", kind.out);
+    assert!(kind.err.contains("line 2: this CREATE TABLE statement"));
+}

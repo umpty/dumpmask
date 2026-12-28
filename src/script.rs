@@ -908,10 +908,26 @@ fn view_content(cursor: &Cursor) -> Result<Content> {
         end = open.range.start;
     }
     let body = start..end;
-    if has_unknown(statement, &body, |_| false) {
+    let whole = 0..statement.raw.len();
+    let mut tokens = statement.within(&whole);
+    let holds_text = tokens.any(|token| match token.kind {
+        Kind::Comment => true,
+        Kind::Name => is_written_by_server(statement.bytes(&token.range)),
+        _ => false,
+    });
+    if holds_text || has_unknown(statement, &body, |_| false) {
         return Ok(Content::Text);
     }
     Ok(content(statement, &body))
+}
+
+/// Whether a name was made of a piece of the query with a text or a comment in
+/// it, as the server does for a column that has none.
+fn is_written_by_server(name: &[u8]) -> bool {
+    let inner = &name[1..name.len() - 1];
+    [&b"'"[..], b"\"", b"/*", b"*/", b"--", b"#", b"$$"]
+        .iter()
+        .any(|mark| memchr::memmem::find(inner, mark).is_some())
 }
 
 /// The libraries behind `USING` in a routine of another language.

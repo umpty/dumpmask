@@ -627,6 +627,9 @@ impl Table {
         let mut how = Pending::default();
         let is_unsigned = self.attributes(cursor, &mut column, &mut how, start)?;
         column.shape = Shape::new(&kind, &arguments, is_unsigned);
+        if column.shape == Shape::Unknown && !RARE_TYPES.contains(&kind.as_str()) {
+            return Err(cursor.unexpected());
+        }
         if how.is_json {
             column.shape = Shape::Json;
         }
@@ -821,6 +824,7 @@ impl Table {
             cursor.at += 1;
             end = cursor.end_before();
         }
+        let inner = start..end;
         let before = statement
             .tokens
             .iter()
@@ -844,7 +848,7 @@ impl Table {
                 CodeKind::Partitions
             },
             columns: self.mentioned(statement, &range),
-            expressions: vec![],
+            expressions: vec![inner],
             range,
         });
     }
@@ -867,6 +871,9 @@ impl Pending {
         }
     }
 }
+
+/// Types of a server for which nothing can be invented.
+const RARE_TYPES: &[&str] = &["xmltype", "mysql_json"];
 
 /// What a foreign key can say about its rows.
 const RULES: &[&str] = &[

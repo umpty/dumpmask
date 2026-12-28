@@ -24,6 +24,9 @@ const ROUNDS: usize = 3;
 const MOST_WORK: f64 = 1000.0;
 /// Below this in megabytes a second something is wrong on any machine.
 const LEAST_SPEED: f64 = 10.0;
+/// The fixed job hashes pieces as short as values, because processors differ
+/// most in how fast they hash long ones.
+const VALUE: usize = 32;
 const FIXED_JOB: &str = "fixed-job";
 
 fn main() -> ExitCode {
@@ -41,6 +44,7 @@ fn main() -> ExitCode {
 }
 
 /// Returns whether every budget is met.
+#[expect(clippy::cast_precision_loss, reason = "a few digits are enough")]
 fn measure() -> io::Result<bool> {
     let mut out = io::stdout().lock();
     let mut starts = vec![];
@@ -102,11 +106,12 @@ fn fixed_job(path: &str) -> io::Result<()> {
         if count == 0 {
             break;
         }
-        hasher.update(&chunk[..count]);
+        for value in chunk[..count].chunks(VALUE) {
+            hasher.update(blake3::hash(value).as_bytes());
+        }
         quotes += memchr::memchr_iter(b'\'', &chunk[..count]).count();
     }
-    println!("{} {quotes}", hasher.finalize());
-    Ok(())
+    writeln!(io::stdout(), "{} {quotes}", hasher.finalize())
 }
 
 fn dump_of(path: &Path, bytes: usize) -> io::Result<String> {

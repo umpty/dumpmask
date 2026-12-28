@@ -913,26 +913,30 @@ fn used_by_view(cursor: &Cursor, database: Option<&str>) -> Vec<TableName> {
         if tokens[place].kind != Kind::Name || bytes(place - 1).eq_ignore_ascii_case(b"as") {
             continue;
         }
-        let name =
-            |place: usize| String::from_utf8_lossy(&unquote(bytes(place), false)).into_owned();
+        let name = |place: usize| {
+            let name = match tokens[place].kind {
+                Kind::Name => unquote(bytes(place), false),
+                Kind::Word => bytes(place).to_vec(),
+                _ => return None,
+            };
+            Some(String::from_utf8_lossy(&name).into_owned())
+        };
         let is_call = tokens
             .get(place + 1)
             .is_some_and(|token| token.kind == Kind::Symbol(b'('));
         let has_owner = tokens[place - 1].kind == Kind::Symbol(b'.');
-        let owner = has_owner.then(|| name(place - 2));
+        let owner = has_owner.then(|| name(place - 2)).flatten();
         let is_whole = match (&owner, database) {
             (None, _) => true,
             (Some(owner), Some(database)) => owner == database,
             (Some(_), None) => is_call,
         };
         if is_whole {
-            let needed = TableName {
+            let needed = name(place).map(|table| TableName {
                 database: database.map(str::to_owned),
-                table: name(place),
-            };
-            if !uses.contains(&needed) {
-                uses.push(needed);
-            }
+                table,
+            });
+            uses.extend(needed.filter(|needed| !uses.contains(needed)));
         }
     }
     uses

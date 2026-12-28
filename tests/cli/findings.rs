@@ -303,3 +303,15 @@ CREATE TRIGGER r BEFORE INSERT ON `t` FOR EACH ROW SET NEW.id = 1;
         run.err
     );
 }
+
+#[test]
+fn a_view_with_names_without_quotes_is_read() {
+    for owner in ["x", "shop"] {
+        let dump = format!(
+            "USE `shop`;\nCREATE TABLE `t` (`a` int);\nCREATE VIEW `v` AS select {owner}.`a` AS `a` from `t` `x`;\n"
+        );
+        let plan = run(&["plan", "--mask-undecided"], dump.as_bytes());
+        assert!(plan.code.is_some_and(|code| code < 100), "{}", plan.err);
+        assert!(plan.out.contains("[tables"), "{}", plan.out);
+    }
+}

@@ -292,6 +292,7 @@ fn nothing_real_comes_through_and_every_relation_holds() {
     }
     try_kept_code(&server);
     try_joins(&server);
+    try_references(&server);
     try_hidden_text(&server, is_mariadb);
     try_collations(&server, is_mariadb);
 }
@@ -428,6 +429,62 @@ SELECT COUNT(DISTINCT town), COUNT(DISTINCT city) FROM towns;";
         assert_eq!(server.sql("masked", QUESTIONS), truth, "{plan}");
     }
     server.sql("", b"DROP DATABASE joins");
+}
+
+/// Whole numbers that refer to a row, in every way that the plan lets a person
+/// fill it in.
+fn try_references(server: &Server) {
+    const QUESTIONS: &[u8] = b"SELECT COUNT(*) FROM orders o JOIN orders_status s ON s.orders_status_id = o.orders_status;
+SELECT COUNT(*) FROM emp e JOIN dept d ON d.dept_no = e.dept_no;
+SELECT COUNT(*) FROM emp e JOIN dept d ON d.dept_no = e.works_in;
+SELECT COUNT(*) FROM logs l JOIN users u ON u.id = l.created_by;
+SELECT COUNT(*) FROM logs l JOIN logs p ON p.id = l.parent;
+SELECT COUNT(*) FROM logs l JOIN users u ON u.id = l.user_ref;";
+    server.sql("", include_bytes!("references.sql"));
+    let truth = server.sql("refs", QUESTIONS);
+    assert_eq!(
+        truth.lines().collect::<Vec<_>>(),
+        ["60", "4", "4", "4", "4", "4"]
+    );
+    let dump = server.dump(&["refs"]);
+    let (plan, _) = dumpmask(&["plan"], &dump);
+    let plan = String::from_utf8(plan).expect("the plan is UTF-8");
+    for column in [
+        "orders_status",
+        "dept_no",
+        "works_in",
+        "created_by",
+        "parent",
+        "user_ref",
+    ] {
+        assert!(plan.contains(&format!("\n{column} = \"DECIDE\"")), "{plan}");
+    }
+    for takes_hints in [false, true] {
+        let filled: Vec<String> = plan
+            .lines()
+            .map(|line| match line.split_once(" = \"DECIDE\"") {
+                Some((name, rest)) => {
+                    let hint = rest.split_once(", perhaps follow ");
+                    match hint {
+                        Some((_, target)) if takes_hints => {
+                            let target = target.split(',').next().unwrap_or_default();
+                            format!("{name} = \"follow {target}\"")
+                        }
+                        _ => format!("{name} = \"keep\""),
+                    }
+                }
+                None => line.to_owned(),
+            })
+            .collect();
+        let (safe, messages) = apply(&(filled.join("\n") + "\n"), &dump);
+        server.sql(
+            "",
+            b"DROP DATABASE IF EXISTS masked; CREATE DATABASE masked",
+        );
+        server.sql("masked", &safe);
+        assert_eq!(server.sql("masked", QUESTIONS), truth, "{messages}\n{plan}");
+    }
+    server.sql("", b"DROP DATABASE refs");
 }
 
 /// Text in code that is no text to this server, and in other places that only

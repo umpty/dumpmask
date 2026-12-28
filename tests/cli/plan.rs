@@ -33,7 +33,7 @@ fn proposes_masks_by_value_and_by_name() {
             "code or same",
         ),
         ("varchar(20)", "('blue')", "DECIDE"),
-        ("int", "(5)", "number"),
+        ("int", "(5)", "DECIDE"),
         ("int", "(NULL)", "number"),
         ("text", r#"('a:1:{i:0;s:1:\"x\";}')"#, "DECIDE"),
         ("tinyint(1)", "(NULL)", "random"),

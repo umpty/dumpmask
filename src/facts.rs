@@ -1,6 +1,6 @@
 //! What the values of a column have in common. It counts and keeps no value.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::Value as Json;
 
@@ -40,10 +40,39 @@ pub(crate) struct Facts {
     /// The lowest and the highest whole number.
     pub(crate) span: Option<(i64, i64)>,
     pub(crate) evidence: Evidence,
+    /// The whole numbers of a column, as long as there are not many.
+    pub(crate) numbers_seen: Numbers,
     few: Few,
     pub(crate) paths: BTreeMap<String, Self>,
     /// Whether a key in the JSON is no name, or there are too many of them.
     pub(crate) has_wild_paths: bool,
+}
+
+/// How many different whole numbers are remembered in a column.
+const MOST_NUMBERS: usize = 10_000;
+
+#[derive(Debug, Default)]
+pub(crate) struct Numbers {
+    set: HashSet<i64>,
+    is_full: bool,
+}
+
+impl Numbers {
+    fn add(&mut self, number: i64) {
+        if self.is_full {
+            return;
+        }
+        self.set.insert(number);
+        if self.set.len() > MOST_NUMBERS {
+            self.set = HashSet::new();
+            self.is_full = true;
+        }
+    }
+
+    /// Whether every number here is also in the other, when both are known.
+    pub(crate) fn is_within(&self, other: &Self) -> bool {
+        !self.is_full && !other.is_full && !self.set.is_empty() && self.set.is_subset(&other.set)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +117,13 @@ impl Facts {
             return;
         }
         self.look_at(bytes);
+        if matches!(shape, Shape::Integer { .. })
+            && let Some(number) = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|text| text.parse::<i64>().ok())
+        {
+            self.numbers_seen.add(number);
+        }
         self.json += u64::from(matches!(bytes.trim_ascii(), b"{}" | b"[]"));
         if detect::is_json(bytes)
             && let Ok(json) = serde_json::from_slice::<Json>(bytes)
